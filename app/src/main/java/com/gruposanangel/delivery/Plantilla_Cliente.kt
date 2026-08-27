@@ -11,5 +11,8 @@ class Plantilla_Cliente (
     val rutaId: String? = null,
     val visitadoAnteriormente: Boolean = false, // 🔥 Nuevo: Guía de ciclo pasado
     val montoCompraPasada: Double = 0.0,          // 🔥 Nuevo: Para mostrar cuánto compró
-    val valor: String = "medio"                  // 🔥 Nuevo: Tipo de cliente (alto, medio, bajo)
+    val valor: String = "medio",                  // 🔥 Nuevo: Tipo de cliente (alto, medio, bajo)
+    val yaVisitadoHoy: Boolean = false,           // ✅ NUEVO: Para feedback visual inmediato
+    val montoCompraHoy: Double = 0.0,             // 💵 NUEVO: Lo que compró hoy realmente
+    val horaUltimaVenta: Long = 0                 // 🕒 NUEVO: Para ordenamiento cronológico al final
 )

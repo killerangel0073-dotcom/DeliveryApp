@@ -12,6 +12,7 @@ import com.gruposanangel.delivery.data.VentaEntity
 import com.gruposanangel.delivery.data.UsuarioEntity
 import com.gruposanangel.delivery.VentaRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -28,8 +29,12 @@ data class SellerSummary(
     val ventas: List<VentaEntity> = emptyList(),
     val totalTicketsActivos: Int = 0,
     val estaEnRuta: Boolean = false,
+    val lastSeen: Long? = null, // 🔥 Nuevo: Último pulso de señal
+    val bateria: Int? = null,   // 🔥 Nuevo: Nivel de batería real
+    val estaCargando: Boolean = false, // 🔥 Nuevo: Estado de carga
     val perfilesVenta: List<com.gruposanangel.delivery.data.PerfilVenta> = emptyList(),
-    val breakdown: List<PerfilBreakdown> = emptyList()
+    val breakdown: List<PerfilBreakdown> = emptyList(),
+    val localPhotoPath: String? = null // 🔥 Añadido al FINAL para no romper posición
 )
 
 data class DashboardUiState(
@@ -38,7 +43,6 @@ data class DashboardUiState(
     val migrationProgress: String = "",
     val migrationMessage: String? = null,
     val totalVentasDia: Double = 0.0,
-    // ... resto igual
     val totalTicketsDia: Int = 0,
     val totalClientesDia: Int = 0,
     val ticketPromedioGlobal: Double = 0.0,
@@ -47,11 +51,12 @@ data class DashboardUiState(
     val nombreAdmin: String = "",
     val photoUrlAdmin: String = "",
     val puestoAdmin: String = "",
-    val contraseñaAdmin: String? = null, // 🔥 Nueva
+    val contraseñaAdmin: String? = null, 
     val error: String? = null,
     val rankingAlto: Double = 0.0,
     val rankingMedio: Double = 0.0,
-    val rankingBajo: Double = 0.0
+    val rankingBajo: Double = 0.0,
+    val isRefreshing: Boolean = false
 )
 
 class DashboardAdminViewModel(
@@ -66,11 +71,13 @@ class DashboardAdminViewModel(
     private var jornadasListener: ListenerRegistration? = null
     private var usersListener: ListenerRegistration? = null
     private var rankingListener: ListenerRegistration? = null
+    private var rtdbListener: com.google.firebase.database.ValueEventListener? = null
 
     private val _ventasFlow = MutableStateFlow<List<VentaEntity>>(emptyList())
     private val _usersFlow = MutableStateFlow<Map<String, UsuarioEntity>>(emptyMap())
     private val _rutasFlow = MutableStateFlow<List<com.google.firebase.firestore.DocumentSnapshot>>(emptyList())
     private val _jornadasFlow = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val _conectividadFlow = MutableStateFlow<Map<String, Triple<Long, Int, Boolean>>>(emptyMap()) // UID -> (Timestamp, Bateria, Cargando)
     private val _detallesFlow = MutableStateFlow<Map<String, List<com.gruposanangel.delivery.data.VentaDetalleEntity>>>(emptyMap())
     private val _catalogFlow = MutableStateFlow<Map<String, Pair<String, String>>>(emptyMap()) 
 
@@ -79,19 +86,21 @@ class DashboardAdminViewModel(
         escucharUsuarios()
         escucharRutas()
         escucharJornadas()
+        escucharConectividadRTDB()
         escucharRankingConfig()
         cargarDatosAdmin()
         
         // 🔥 MOTOR DE REACTIVIDAD: Combinar los flujos en tiempo real
-        combine(_ventasFlow, _usersFlow, _rutasFlow, _jornadasFlow, _detallesFlow, _catalogFlow) { args ->
+        combine(_ventasFlow, _usersFlow, _rutasFlow, _jornadasFlow, _conectividadFlow, _detallesFlow, _catalogFlow) { args ->
             val ventas = args[0] as List<VentaEntity>
             val users = args[1] as Map<String, UsuarioEntity>
             val rutas = args[2] as List<com.google.firebase.firestore.DocumentSnapshot>
             val jornadas = args[3] as Map<String, Boolean>
-            val detallesMap = args[4] as Map<String, List<com.gruposanangel.delivery.data.VentaDetalleEntity>>
-            val catalog = args[5] as Map<String, Pair<String, String>>
+            val conectividad = args[4] as Map<String, Triple<Long, Int, Boolean>>
+            val detallesMap = args[5] as Map<String, List<com.gruposanangel.delivery.data.VentaDetalleEntity>>
+            val catalog = args[6] as Map<String, Pair<String, String>>
 
-            procesarDatos(ventas, users, rutas, jornadas, detallesMap, catalog)
+            procesarDatos(ventas, users, rutas, jornadas, conectividad, detallesMap, catalog)
         }.onEach { nuevoEstado ->
             _uiState.update { nuevoEstado }
         }.launchIn(viewModelScope)
@@ -143,12 +152,6 @@ class DashboardAdminViewModel(
                     } else null
                 )
             }
-            
-            val vendedoresSet = snapshot.documents.mapNotNull { doc ->
-                val puesto = doc.getString("puestoTrabajo")?.lowercase(Locale.getDefault()) ?: ""
-                if (puesto.contains("vendedor") || puesto.contains("ruta")) doc.id else null
-            }.toSet()
-
             _usersFlow.value = usersMap
         }
     }
@@ -163,6 +166,24 @@ class DashboardAdminViewModel(
                     }
                 }
             }
+    }
+
+    private fun escucharConectividadRTDB() {
+        val rtdb = com.google.firebase.database.FirebaseDatabase.getInstance("https://appventas--san-angel-default-rtdb.firebaseio.com/").reference
+        rtdbListener = rtdb.child("vendedores_en_vivo").addValueEventListener(object : com.google.firebase.database.ValueEventListener {
+            override fun onDataChange(snapshot: com.google.firebase.database.DataSnapshot) {
+                val map = mutableMapOf<String, Triple<Long, Int, Boolean>>()
+                snapshot.children.forEach { child ->
+                    val uid = child.key ?: return@forEach
+                    val ts = child.child("timestamp").getValue(Long::class.java) ?: 0L
+                    val bat = child.child("battery").getValue(Int::class.java) ?: 0
+                    val charging = child.child("isCharging").getValue(Boolean::class.java) ?: false
+                    map[uid] = Triple(ts, bat, charging)
+                }
+                _conectividadFlow.value = map
+            }
+            override fun onCancelled(error: com.google.firebase.database.DatabaseError) {}
+        })
     }
 
     private fun escucharRankingConfig() {
@@ -189,7 +210,7 @@ class DashboardAdminViewModel(
                         nombreAdmin = doc.getString("nombre") ?: "",
                         photoUrlAdmin = doc.getString("photo_url") ?: "",
                         puestoAdmin = doc.getString("puestoTrabajo") ?: "Administrador",
-                        contraseñaAdmin = doc.getString("contraseña") // 🔥 Recuperamos la contraseña personalizada
+                        contraseñaAdmin = doc.getString("contraseña") 
                     ) }
                 }
             } catch (e: Exception) { }
@@ -249,10 +270,7 @@ class DashboardAdminViewModel(
                             canceladoPorNombre = doc.getString("canceladoPorNombre"),
                             fechaCancelacion = doc.getTimestamp("fechaCancelacion")?.toDate()?.time
                         )
-                        
-                        // 🔥 CARGA DE DETALLES BAJO DEMANDA (Para Admin)
                         cargarDetallesVentaAdmin(v.id)
-                        
                         v
                     }
                     _ventasFlow.value = ventasList
@@ -262,19 +280,15 @@ class DashboardAdminViewModel(
 
     private fun cargarDetallesVentaAdmin(ventaId: String) {
         if (_detallesFlow.value.containsKey(ventaId)) return
-        
         viewModelScope.launch {
             try {
-                // Buscamos detalles en la subcolección 'productos' o 'detalles'
                 var prodsSnap = db.collection("ventas").document(ventaId).collection("productos").get().await()
                 if (prodsSnap.isEmpty) {
                     prodsSnap = db.collection("ventas").document(ventaId).collection("detalles").get().await()
                 }
-
                 val detalles = prodsSnap.documents.map { d ->
                     val pId = d.id
                     val baseId = pId.split("_")[0]
-                    
                     com.gruposanangel.delivery.data.VentaDetalleEntity(
                         ventaId = ventaId,
                         productoId = baseId,
@@ -286,13 +300,10 @@ class DashboardAdminViewModel(
                         stockId = pId
                     )
                 }
-                
                 val current = _detallesFlow.value.toMutableMap()
                 current[ventaId] = detalles
                 _detallesFlow.value = current
-            } catch (e: Exception) {
-                Log.e("AdminVM", "Error cargando detalles ticket $ventaId", e)
-            }
+            } catch (e: Exception) { }
         }
     }
 
@@ -301,49 +312,30 @@ class DashboardAdminViewModel(
         users: Map<String, UsuarioEntity>,
         rutasDocs: List<com.google.firebase.firestore.DocumentSnapshot>,
         jornadas: Map<String, Boolean>,
+        conectividad: Map<String, Triple<Long, Int, Boolean>>,
         detallesMap: Map<String, List<com.gruposanangel.delivery.data.VentaDetalleEntity>>,
         catalog: Map<String, Pair<String, String>>
     ): DashboardUiState {
-        // 1. Crear un mapeo de Almacén -> Usuario y Ruta -> Almacén
         val almacenToVendedor = mutableMapOf<String, String>() 
         val rutaToAlmacen = mutableMapOf<String, String>()    
-        
         rutasDocs.forEach { doc ->
             val rutaName = doc.getString("nombre") ?: doc.id
             val almRef = doc.getDocumentReference("almacenAsignado")
             val vendRef = doc.getDocumentReference("vendedorAsignado")
-            
             if (almRef != null) {
                 rutaToAlmacen[rutaName] = almRef.id
-                if (vendRef != null) {
-                    almacenToVendedor[almRef.id] = vendRef.id
-                }
+                if (vendRef != null) almacenToVendedor[almRef.id] = vendRef.id
             }
         }
-
-        // 2. Identificar todas las unidades que debemos mostrar (Prioridad: Rutas configuradas)
         val todasLasUnidadesAMostrar = rutaToAlmacen.keys.toMutableSet()
-        
-        // 3. Agrupar Ventas por RutaId (Nuevo) o AlmacenId (Legacy)
         val ventasPorRutaFinal = todasLasVentasRaw.groupBy { v ->
-            val rId = v.rutaId
-            if (!rId.isNullOrEmpty()) {
-                // Si la venta ya trae el nombre de la ruta, lo usamos
-                v.rutaNombre ?: rId
-            } else {
-                // Fallback: Inferir el nombre de la ruta por el AlmacenId
-                rutaToAlmacen.entries.find { it.value == v.almacenId }?.key ?: (v.almacenId ?: "Sin Almacen")
-            }
+            v.rutaNombre ?: rutaToAlmacen.entries.find { it.value == v.almacenId }?.key ?: (v.almacenId ?: "Sin Almacen")
         }
-
-        // Asegurar que rutas con ventas pero no configuradas también aparezcan
         ventasPorRutaFinal.keys.forEach { if (it != "Sin Almacen") todasLasUnidadesAMostrar.add(it) }
 
         val resumen = todasLasUnidadesAMostrar.map { identificadorRuta ->
             val ventasRuta = ventasPorRutaFinal[identificadorRuta] ?: emptyList()
             val almacenIdAsociado = rutaToAlmacen[identificadorRuta]
-            
-            // Buscar al responsable según la ruta
             val vendedorUid = almacenToVendedor[almacenIdAsociado]
             val responsableActual = if (vendedorUid != null) users[vendedorUid] else null
             
@@ -352,7 +344,6 @@ class DashboardAdminViewModel(
             val clientesConVentaReal = ventasActivas.map { it.clienteId }.distinct().size
             val promedio = if (ventasActivas.isNotEmpty()) totalVendido / ventasActivas.size else 0.0
 
-            // Perfiles (Usamos los del responsable actual)
             val perfiles = mutableListOf<com.gruposanangel.delivery.data.PerfilVenta>()
             if (responsableActual != null) {
                 try {
@@ -388,6 +379,8 @@ class DashboardAdminViewModel(
                 PerfilBreakdown(perfil.id, perfil.nombre, detPerfil.sumOf { it.precio * it.cantidad }, detPerfil.sumOf { it.cantidad })
             }
 
+            val infoConex = if (responsableActual != null) conectividad[responsableActual.uid] else null
+
             SellerSummary(
                 uid = responsableActual?.uid ?: (almacenIdAsociado ?: identificadorRuta),
                 nombre = responsableActual?.nombre ?: identificadorRuta.replace("Vendedor ", ""),
@@ -399,23 +392,22 @@ class DashboardAdminViewModel(
                 ventas = ventasRuta,
                 totalTicketsActivos = ventasActivas.size,
                 estaEnRuta = jornadas[responsableActual?.uid] ?: false,
+                lastSeen = infoConex?.first,
+                bateria = infoConex?.second,
+                estaCargando = infoConex?.third ?: false,
                 perfilesVenta = perfiles,
-                breakdown = breakdown
+                breakdown = breakdown,
+                localPhotoPath = null // Se poblará bajo demanda si es necesario o en una versión futura híbrida
             )
         }.sortedByDescending { it.totalVendido }
 
         val ventasActivasGlobal = todasLasVentasRaw.filter { it.estado != "CANCELADA" }
-        val totalVentas = ventasActivasGlobal.sumOf { it.total }
-        val totalTickets = ventasActivasGlobal.size
-        val totalClientes = ventasActivasGlobal.map { it.clienteId }.distinct().size
-        val promedioGlobal = if (totalTickets > 0) totalVentas / totalTickets else 0.0
-
         return _uiState.value.copy(
             isLoading = false,
-            totalVentasDia = totalVentas,
-            totalTicketsDia = totalTickets,
-            totalClientesDia = totalClientes,
-            ticketPromedioGlobal = promedioGlobal,
+            totalVentasDia = ventasActivasGlobal.sumOf { it.total },
+            totalTicketsDia = ventasActivasGlobal.size,
+            totalClientesDia = ventasActivasGlobal.map { it.clienteId }.distinct().size,
+            ticketPromedioGlobal = if (ventasActivasGlobal.isNotEmpty()) ventasActivasGlobal.sumOf { it.total } / ventasActivasGlobal.size else 0.0,
             resumenVendedores = resumen,
             todasLasVentasHoy = todasLasVentasRaw
         )
@@ -425,10 +417,9 @@ class DashboardAdminViewModel(
         _uiState.update { it.copy(migrationMessage = null) }
     }
 
-    // 🔥 SANEAMIENTO 1: VINCULAR POR ALMACÉN
     fun sanearPorAlmacen() {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isMigrating = true, migrationProgress = "Escaneando por Almacén...", migrationMessage = null) }
+            _uiState.update { it.copy(isMigrating = true, migrationProgress = "Escaneando...", migrationMessage = null) }
             try {
                 val rutasSnap = db.collection("rutas").get().await()
                 val mapAlmARuta = rutasSnap.documents.mapNotNull { doc ->
@@ -436,19 +427,12 @@ class DashboardAdminViewModel(
                     val aRef = doc.getDocumentReference("almacenAsignado")
                     if (aRef != null) aRef.id to rNom else null
                 }.toMap()
-
                 val ventasSnap = db.collection("ventas").get().await()
                 val paraCorregir = ventasSnap.documents.filter { doc ->
                     val rId = doc.getString("rutaId")
                     val aId = doc.getString("almacenId") ?: doc.getString("almacenVendedorId")
                     rId.isNullOrEmpty() && !aId.isNullOrEmpty() && mapAlmARuta.containsKey(aId)
                 }
-
-                if (paraCorregir.isEmpty()) {
-                    _uiState.update { it.copy(isMigrating = false, migrationMessage = "No hay ventas para vincular por Almacén.") }
-                    return@launch
-                }
-
                 var count = 0
                 paraCorregir.chunked(500).forEach { batchDocs ->
                     val batch = db.batch()
@@ -458,19 +442,15 @@ class DashboardAdminViewModel(
                     }
                     batch.commit().await()
                     count += batchDocs.size
-                    _uiState.update { it.copy(migrationProgress = "Corregidos $count de ${paraCorregir.size}...") }
                 }
-                _uiState.update { it.copy(isMigrating = false, migrationMessage = "✅ ÉXITO: $count ventas vinculadas por Almacén.") }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(isMigrating = false, migrationMessage = "❌ Error: ${e.message}") }
-            }
+                _uiState.update { it.copy(isMigrating = false, migrationMessage = "✅ Saneado: $count ventas.") }
+            } catch (e: Exception) { _uiState.update { it.copy(isMigrating = false, migrationMessage = "❌ Error: ${e.message}") } }
         }
     }
 
-    // 🔥 SANEAMIENTO 2: VINCULAR POR CLIENTE (PROFUNDO)
     fun sanearPorCliente() {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isMigrating = true, migrationProgress = "Mapeando Clientes...", migrationMessage = null) }
+            _uiState.update { it.copy(isMigrating = true, migrationProgress = "Mapeando...", migrationMessage = null) }
             try {
                 val rutasSnap = db.collection("rutas").get().await()
                 val mapRutaAAlm = rutasSnap.documents.mapNotNull { doc ->
@@ -478,24 +458,14 @@ class DashboardAdminViewModel(
                     val aRef = doc.getDocumentReference("almacenAsignado")
                     if (aRef != null) rNom to aRef.id else null
                 }.toMap()
-
                 val clientesSnap = db.collection("clientes").get().await()
-                val mapCliARuta = clientesSnap.documents.associate { 
-                    it.id to (it.getString("rutaId") ?: it.getString("id_ruta") ?: "")
-                }
-
+                val mapCliARuta = clientesSnap.documents.associate { it.id to (it.getString("rutaId") ?: it.getString("id_ruta") ?: "") }
                 val ventasSnap = db.collection("ventas").get().await()
                 val paraCorregir = ventasSnap.documents.filter { doc ->
                     val rId = doc.getString("rutaId")
                     val cId = doc.getString("clienteId") ?: ""
                     rId.isNullOrEmpty() && mapCliARuta.containsKey(cId) && mapCliARuta[cId]!!.isNotEmpty()
                 }
-
-                if (paraCorregir.isEmpty()) {
-                    _uiState.update { it.copy(isMigrating = false, migrationMessage = "No hay ventas para vincular por Cliente.") }
-                    return@launch
-                }
-
                 var count = 0
                 paraCorregir.chunked(500).forEach { batchDocs ->
                     val batch = db.batch()
@@ -510,12 +480,9 @@ class DashboardAdminViewModel(
                     }
                     batch.commit().await()
                     count += batchDocs.size
-                    _uiState.update { it.copy(migrationProgress = "Vinculados $count de ${paraCorregir.size}...") }
                 }
-                _uiState.update { it.copy(isMigrating = false, migrationMessage = "✅ ÉXITO: $count ventas vinculadas por Cliente.") }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(isMigrating = false, migrationMessage = "❌ Error: ${e.message}") }
-            }
+                _uiState.update { it.copy(isMigrating = false, migrationMessage = "✅ Saneado: $count ventas.") }
+            } catch (e: Exception) { _uiState.update { it.copy(isMigrating = false, migrationMessage = "❌ Error: ${e.message}") } }
         }
     }
 
@@ -525,14 +492,29 @@ class DashboardAdminViewModel(
         jornadasListener?.remove()
         usersListener?.remove()
         rankingListener?.remove()
+        rtdbListener?.let {
+            com.google.firebase.database.FirebaseDatabase.getInstance("https://appventas--san-angel-default-rtdb.firebaseio.com/").reference
+                .child("vendedores_en_vivo").removeEventListener(it)
+        }
+    }
+
+    fun refresh() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true) }
+            try {
+                // Para el admin, refrescamos las ventas de hoy de forma global
+                ventaRepository.descargarVentasDia("", "")
+                delay(800)
+            } catch (e: Exception) {
+                Log.e("AdminVM", "Error en refresh: ${e.message}")
+            } finally {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
     }
 }
 
-class DashboardAdminViewModelFactory(
-    private val ventaRepository: VentaRepository
-) : ViewModelProvider.Factory {
+class DashboardAdminViewModelFactory(private val ventaRepository: VentaRepository) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        return DashboardAdminViewModel(ventaRepository) as T
-    }
+    override fun <T : ViewModel> create(modelClass: Class<T>): T = DashboardAdminViewModel(ventaRepository) as T
 }

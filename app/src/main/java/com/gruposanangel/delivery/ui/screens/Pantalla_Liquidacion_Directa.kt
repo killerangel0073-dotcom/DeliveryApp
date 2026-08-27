@@ -150,7 +150,7 @@ fun PantallaLiquidacionDirecta(
                             .clip(RoundedCornerShape(20.dp))
                             .clickable(
                                 interactionSource = interactionSourceArqueo,
-                                indication = androidx.compose.material.ripple.rememberRipple(color = RojoDelisa.copy(alpha = 0.1f)),
+                                indication = ripple(color = RojoDelisa.copy(alpha = 0.1f)),
                                 onClick = { retornarABodega = false }
                             ),
                         shape = RoundedCornerShape(20.dp),
@@ -211,7 +211,7 @@ fun PantallaLiquidacionDirecta(
                             .clip(RoundedCornerShape(20.dp))
                             .clickable(
                                 interactionSource = interactionSourceLiquidar,
-                                indication = androidx.compose.material.ripple.rememberRipple(color = NegroPremium.copy(alpha = 0.1f)),
+                                indication = ripple(color = NegroPremium.copy(alpha = 0.1f)),
                                 onClick = { retornarABodega = true }
                             ),
                         shape = RoundedCornerShape(20.dp),

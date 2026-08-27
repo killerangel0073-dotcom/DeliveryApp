@@ -25,7 +25,8 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 sealed class CameraEvent {
-    object CenterOnClients : CameraEvent()
+    object CenterOnAll : CameraEvent()
+    object CenterOnItinerary : CameraEvent()
 }
 
 data class MapaUiState(
@@ -47,24 +48,19 @@ data class MapaUiState(
     // 🔥 Visor de Hojas de Ruta
     val itinerarioActivo: Itinerario? = null,
     val modoHojaRuta: Boolean = false,
-    val clientesRuta: List<Cliente> = emptyList()
+    val clientesRuta: List<Cliente> = emptyList(),
+    val clientesVisitadosHoy: Map<String, Double> = emptyMap(), // 🔥 Cambiado de Set<String> a Map para tener montos
+    val sinRutaParaHoy: Boolean = false,
+    val diaHoy: String = "",
+    val cicloHoy: String = "",
+    val metaRuta: Double = 0.0
 )
 
 class MapaViewModel(
     private var repositoryCliente: RepositoryCliente? = null,
-    private var repositoryRuta: RepositoryRuta? = null
+    private var repositoryRuta: RepositoryRuta? = null,
+    private val repositoryVenta: com.gruposanangel.delivery.VentaRepository? = null
 ) : ViewModel() {
-
-    fun setRepositories(repoCliente: RepositoryCliente, repoRuta: RepositoryRuta) {
-        if (this.repositoryCliente == null) {
-            this.repositoryCliente = repoCliente
-            this.repositoryRuta = repoRuta
-            cargarDatosUsuario()
-            if (_uiState.value.markersVisible) {
-                cargarClientes()
-            }
-        }
-    }
 
     private val _uiState = MutableStateFlow(MapaUiState())
     val uiState: StateFlow<MapaUiState> = _uiState.asStateFlow()
@@ -73,7 +69,9 @@ class MapaViewModel(
     val cameraEvents = _cameraEvents.asSharedFlow()
 
     val cameraPositionState = CameraPositionState(
-        position = CameraPosition.fromLatLngZoom(LatLng(19.4768, -96.5897), 12f)
+        position = com.gruposanangel.delivery.SegundoPlano.LocationState.ultimaUbicacion.value?.let { loc ->
+            CameraPosition.fromLatLngZoom(LatLng(loc.latitude, loc.longitude), 15f)
+        } ?: CameraPosition.fromLatLngZoom(LatLng(19.4768, -96.5897), 12f)
     )
 
     private val RTDB_URL = "https://appventas--san-angel-default-rtdb.firebaseio.com/"
@@ -85,9 +83,55 @@ class MapaViewModel(
     private var cacheUsuariosActivos: Map<String, com.google.firebase.firestore.DocumentSnapshot> = emptyMap()
 
     init {
-        if (repositoryCliente != null) {
-            cargarDatosUsuario()
-            preCargarUsuarios() // 🔥 Carga inicial para velocidad
+        inicializarCalendario()
+        cargarDatosUsuario()
+        preCargarUsuarios()
+    }
+
+    private fun inicializarCalendario() {
+        val cal = java.util.Calendar.getInstance()
+        val diaNum = cal.get(java.util.Calendar.DAY_OF_WEEK)
+        val diaNom = when(diaNum) {
+            java.util.Calendar.MONDAY -> "Lun"
+            java.util.Calendar.TUESDAY -> "Mar"
+            java.util.Calendar.WEDNESDAY -> "Mie"
+            java.util.Calendar.THURSDAY -> "Jue"
+            java.util.Calendar.FRIDAY -> "Vie"
+            java.util.Calendar.SATURDAY -> "Sab"
+            else -> "Dom"
+        }
+
+        val fechaReferencia = java.util.Calendar.getInstance().apply {
+            set(2025, java.util.Calendar.JANUARY, 6, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        
+        val hoy = System.currentTimeMillis()
+        val diffMs = hoy - fechaReferencia
+        val semanasTranscurridas = (diffMs / (1000L * 60 * 60 * 24 * 7)).toInt()
+        val cicloVisual = if (semanasTranscurridas % 2 == 0) "A" else "B"
+
+        _uiState.update { it.copy(diaHoy = diaNom, cicloHoy = cicloVisual) }
+    }
+
+    private var jobVentas: kotlinx.coroutines.Job? = null
+
+    private fun escucharVentasHoy(vendedorId: String) {
+        jobVentas?.cancel()
+        val cal = java.util.Calendar.getInstance()
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        val inicio = cal.timeInMillis
+        val fin = inicio + 86399999L
+
+        jobVentas = viewModelScope.launch {
+            repositoryVenta?.obtenerVentasPorPeriodoFlow(vendedorId, inicio, fin)?.collect { ventas ->
+                // Agrupamos por cliente y sumamos el total de hoy
+                val mapaVentas = ventas.groupBy { it.clienteId }
+                    .mapValues { entry -> entry.value.sumOf { it.total } }
+                _uiState.update { it.copy(clientesVisitadosHoy = mapaVentas) }
+            }
         }
     }
 
@@ -102,9 +146,14 @@ class MapaViewModel(
 
     fun sobreescribirAdmin(esAdmin: Boolean) {
         val puestoFake = if (esAdmin) "Supervisor" else "Vendedor"
-        _uiState.update { it.copy(puestoTrabajo = puestoFake) }
-        cargarClientes(triggerCenter = false)
         val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+        
+        _uiState.update { it.copy(puestoTrabajo = puestoFake) }
+        
+        // 🚀 RE-SINCRONIZAR VENTAS: Si activamos modo admin, escuchamos todo el panorama
+        escucharVentasHoy(if (esAdmin) "" else uid)
+        
+        cargarClientes(triggerCenter = false)
         escucharUbicacionesVendedores(uid, puestoFake, _uiState.value.miRuta)
     }
 
@@ -114,13 +163,34 @@ class MapaViewModel(
             try {
                 val doc = db.collection("users").document(uid).get().await()
                 val puesto = doc.getString("puestoTrabajo") ?: ""
+                val pLimpio = puesto.trim().uppercase()
+                val esAdmin = pLimpio == "CEO" || pLimpio.contains("GERENTE") || pLimpio.contains("SUPERVISOR") || pLimpio.contains("ADMIN") || pLimpio.contains("DIRECCION")
                 
+                // 🚀 ESCUCHA DE VENTAS INTELIGENTE: Si es admin, escucha todo (""), si no, solo lo suyo
+                escucharVentasHoy(if (esAdmin) "" else uid)
+                
+                // 🔥 CARGA PROACTIVA PARA ADMIN: Aseguramos tener las ventas de todos en Room
+                if (esAdmin) {
+                    launch(Dispatchers.IO) {
+                        repositoryVenta?.descargarVentasDia("", "")
+                    }
+                }
+
                 val rRef = doc.getDocumentReference("rutaAsignada")
                 val rNom = doc.getString("ultimaRutaNombre")
                 val rutaNombre = rRef?.id ?: rNom
 
-                _uiState.update { it.copy(puestoTrabajo = puesto, miRuta = rutaNombre) }
+                _uiState.update { it.copy(
+                    puestoTrabajo = puesto, 
+                    miRuta = rutaNombre,
+                    seguirVendedor = null // 📍 INICIO LIBRE: El usuario decide si seguir o no
+                ) }
                 
+                val esVendedor = puesto.trim() in listOf("Vendedor de Ruta", "Suplente de Ruta")
+                if (esVendedor && !rutaNombre.isNullOrEmpty()) {
+                    autoCargarRutaDelDia(rutaNombre)
+                }
+
                 if (puesto.trim() in listOf("CEO", "Gerente General", "Supervisor", "Administración", "Gerente")) {
                     cargarListaRutas()
                 }
@@ -129,6 +199,17 @@ class MapaViewModel(
             } catch (e: Exception) {
                 Log.e("MapaVM", "Error cargando datos de usuario", e)
             }
+        }
+    }
+
+    private fun autoCargarRutaDelDia(ruta: String) {
+        val diaNom = _uiState.value.diaHoy
+        val cicloVisual = _uiState.value.cicloHoy
+
+        if (diaNom != "Dom") {
+            cargarHojaRuta(ruta, diaNom, cicloVisual, esAutomatico = true)
+        } else {
+            _uiState.update { it.copy(sinRutaParaHoy = true) }
         }
     }
 
@@ -210,24 +291,33 @@ class MapaViewModel(
             val lng = doc.child("longitude").getValue(Double::class.java) ?: 0.0
             val acc = doc.child("accuracy").getValue(Double::class.java)?.toFloat() ?: 10f
             val speed = doc.child("speed").getValue(Double::class.java) ?: 0.0
+            val bearing = doc.child("bearing").getValue(Float::class.java) ?: 0f
             val battery = doc.child("battery").getValue(Int::class.java) ?: 0
             val status = doc.child("status").getValue(String::class.java) ?: "ONLINE"
             val tsLong = doc.child("timestamp").getValue(Long::class.java) ?: System.currentTimeMillis()
             
-            VendedorUbicacion(nombreRuta, lat, lng, acc, speed, battery, status, com.google.firebase.Timestamp(java.util.Date(tsLong)))
+            VendedorUbicacion(nombreRuta, lat, lng, acc, speed, battery, status, com.google.firebase.Timestamp(java.util.Date(tsLong)), bearing)
         } else {
-            VendedorUbicacion(nombreRuta, 0.0, 0.0, 0f, 0.0, 0, "OFFLINE", com.google.firebase.Timestamp.now())
+            VendedorUbicacion(nombreRuta, 0.0, 0.0, 0f, 0.0, 0, "OFFLINE", com.google.firebase.Timestamp.now(), 0f)
         }
     }
 
     fun toggleMarkersVisible() {
         val currentVisible = _uiState.value.markersVisible
         val nextVisible = !currentVisible
-        if (nextVisible) {
-            if (_uiState.value.clientes.isEmpty()) cargarClientes(triggerCenter = true)
-            else viewModelScope.launch { _cameraEvents.emit(CameraEvent.CenterOnClients) }
-        }
+        
         _uiState.update { it.copy(markersVisible = nextVisible) }
+        
+        if (nextVisible) {
+            if (_uiState.value.clientes.isEmpty()) {
+                cargarClientes(triggerCenter = true)
+            } else {
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(100)
+                    _cameraEvents.emit(CameraEvent.CenterOnAll)
+                }
+            }
+        }
     }
 
     private fun cargarClientes(triggerCenter: Boolean = false) {
@@ -239,21 +329,36 @@ class MapaViewModel(
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repositoryCliente?.obtenerClientesLocal()?.collect { entidades ->
+                combine(
+                    repositoryCliente?.obtenerClientesLocal() ?: flowOf(emptyList()),
+                    _uiState.map { it.clientesVisitadosHoy.keys }.distinctUntilChanged(),
+                    _uiState.map { it.markersVisible }.distinctUntilChanged()
+                ) { entidades, visitadosHoyIds, visible ->
                     val filtrados = entidades.filter { ent ->
                         val cumpleActivo = ent.activo
-                        val cumpleRuta = if (esAdmin) {
+                        
+                        // Lógica de Visibilidad Híbrida:
+                        // 1. Siempre mostrar si tiene venta hoy (independiente del filtro de ruta)
+                        val tieneVentaHoy = visitadosHoyIds.contains(ent.id)
+                        
+                        // 2. Mostrar si cumple el filtro de ruta Y el botón "Ver Clientes" está activo
+                        val cumpleFiltroRuta = if (esAdmin) {
                             filtroRuta == "Todas las Rutas" || ent.rutaId == filtroRuta
                         } else {
                             miRuta.isNullOrEmpty() || ent.rutaId == miRuta
                         }
-                        cumpleActivo && cumpleRuta
+                        
+                        val visiblePorFiltro = visible && cumpleFiltroRuta
+                        
+                        cumpleActivo && (tieneVentaHoy || visiblePorFiltro)
                     }
+                    filtrados
+                }.collect { filtrados ->
                     val lista = filtrados.map { ent ->
                         Cliente(ent.id, ent.nombreNegocio, ent.ubicacionLat, ent.ubicacionLon, ent.valorCliente, ent.nombreDueno, ent.telefono, ent.fotografiaUrl)
                     }
                     _uiState.update { it.copy(clientes = lista, isLoading = false) }
-                    if (triggerCenter && lista.isNotEmpty()) _cameraEvents.emit(CameraEvent.CenterOnClients)
+                    if (triggerCenter && lista.isNotEmpty()) _cameraEvents.emit(CameraEvent.CenterOnAll)
                 }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = e.message) }
@@ -287,9 +392,54 @@ class MapaViewModel(
     // 🗺️ LÓGICA DE HOJAS DE RUTA
     // ---------------------------------------------------------
 
-    fun cargarHojaRuta(ruta: String, dia: String, ciclo: String) {
+    private fun calcularMetaRuta(ids: Set<String>) {
+        if (ids.isEmpty()) {
+            _uiState.update { it.copy(metaRuta = 0.0) }
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // Obtener ventas de los últimos 90 días para referencia
+                val inicio = System.currentTimeMillis() - (90L * 24 * 60 * 60 * 1000)
+                val fin = System.currentTimeMillis() + 86400000L
+                val todasVentas = repositoryVenta?.obtenerVentasPorPeriodo("", inicio, fin) ?: emptyList()
+
+                val cal = java.util.Calendar.getInstance()
+                val validas = todasVentas.filter { it.total > 0 && it.estado.uppercase() != "CANCELADA" }
+                
+                val mapaUltimaVenta = validas.groupBy { it.clienteId }.mapValues { (_, ventasCliente) ->
+                    val ventasPorDia = ventasCliente.groupBy { v ->
+                        cal.timeInMillis = v.fecha
+                        "${cal.get(java.util.Calendar.YEAR)}_${cal.get(java.util.Calendar.DAY_OF_YEAR)}"
+                    }
+                    val diaMasReciente = ventasPorDia.maxByOrNull { entry -> 
+                        entry.value.maxOf { it.fecha } 
+                    }
+                    diaMasReciente?.value?.sumOf { it.total } ?: 0.0
+                }
+
+                var totalMeta = 0.0
+                ids.forEach { id ->
+                    totalMeta += mapaUltimaVenta[id] ?: 0.0
+                }
+
+                _uiState.update { it.copy(metaRuta = totalMeta) }
+            } catch (e: Exception) {
+                Log.e("MapaVM", "Error calculando meta ruta", e)
+            }
+        }
+    }
+
+    fun cargarHojaRuta(ruta: String, dia: String, ciclo: String, esAutomatico: Boolean = false) {
         val itinerarioId = "${ruta.replace(" ", "")}_${dia}_$ciclo"
-        _uiState.update { it.copy(isLoading = true) }
+        
+        _uiState.update { it.copy(
+            isLoading = true, 
+            sinRutaParaHoy = false,
+            // 🎯 Si es una carga MANUAL, apagamos el visor general para entrar en "Modo Enfoque"
+            markersVisible = if (esAutomatico) it.markersVisible else false 
+        ) }
         
         viewModelScope.launch {
             try {
@@ -310,10 +460,17 @@ class MapaViewModel(
                         isLoading = false
                     ) }
                     
-                    // Centrar cámara en los puntos de la hoja
-                    _cameraEvents.emit(CameraEvent.CenterOnClients)
+                    // 🎯 Calcular meta histórica de la ruta
+                    calcularMetaRuta(idsEnHoja)
+                    
+                    kotlinx.coroutines.delay(300)
+                    _cameraEvents.emit(CameraEvent.CenterOnItinerary)
                 } else {
-                    _uiState.update { it.copy(isLoading = false, error = "⚠️ La ruta solicitada no tiene clientes asignados o no existe") }
+                    _uiState.update { it.copy(
+                        isLoading = false, 
+                        sinRutaParaHoy = esAutomatico,
+                        error = if (!esAutomatico) "⚠️ La ruta solicitada no tiene clientes asignados o no existe" else null
+                    ) }
                 }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = "Error al cargar ruta: ${e.message}") }
@@ -326,7 +483,13 @@ class MapaViewModel(
     }
 
     fun limpiarHojaRuta() {
-        _uiState.update { it.copy(itinerarioActivo = null, modoHojaRuta = false, clientesRuta = emptyList()) }
+        _uiState.update { it.copy(
+            itinerarioActivo = null, 
+            modoHojaRuta = false, 
+            clientesRuta = emptyList(),
+            metaRuta = 0.0
+            // 🛡️ Ya no forzamos markersVisible, el mapa respetará el estado previo del botón "CLIENTES"
+        ) }
     }
 
     override fun onCleared() {
@@ -338,12 +501,11 @@ class MapaViewModel(
 
 class MapaViewModelFactory(
     private val repositoryCliente: RepositoryCliente,
-    private val repositoryRuta: RepositoryRuta
+    private val repositoryRuta: RepositoryRuta,
+    private val repositoryVenta: com.gruposanangel.delivery.VentaRepository
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        val vm = MapaViewModel()
-        vm.setRepositories(repositoryCliente, repositoryRuta)
-        return vm as T
+        return MapaViewModel(repositoryCliente, repositoryRuta, repositoryVenta) as T
     }
 }

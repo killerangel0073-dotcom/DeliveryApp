@@ -361,7 +361,7 @@ fun MovimientosInventarioScreen(
     // 🔥 DIÁLOGO DE ÉXITO CON SALIDA AUTOMÁTICA (MODERNO)
     if (state.mostrarDialogoExito) {
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = { viewModel.dismissSuccessDialog() },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(28.dp),
             title = {
@@ -383,18 +383,38 @@ fun MovimientosInventarioScreen(
             },
             text = {
                 Text(
-                    text = "La carga se ha procesado correctamente.\nSaliendo al dashboard...",
+                    text = if (isTabMode) "La carga se ha procesado correctamente.\nListo para el siguiente movimiento." else "La carga se ha procesado correctamente.\nSaliendo al dashboard...",
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             },
-            confirmButton = { }
+            confirmButton = {
+                TextButton(
+                    onClick = { 
+                        viewModel.dismissSuccessDialog()
+                        if (isTabMode) {
+                            viewModel.limpiarPantalla()
+                        } else {
+                            navController.popBackStack()
+                        }
+                    }
+                ) {
+                    Text("ACEPTAR", fontWeight = FontWeight.ExtraBold, color = DelisaRed)
+                }
+            }
         )
         
         LaunchedEffect(Unit) {
             kotlinx.coroutines.delay(2200)
-            navController.popBackStack()
+            if (state.mostrarDialogoExito) {
+                viewModel.dismissSuccessDialog()
+                if (isTabMode) {
+                    viewModel.limpiarPantalla()
+                } else {
+                    navController.popBackStack()
+                }
+            }
         }
     }
 
@@ -453,12 +473,12 @@ fun SelectorCard(
             .clip(RoundedCornerShape(20.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material.ripple.rememberRipple(color = DelisaRed.copy(alpha = 0.1f)),
+                indication = ripple(color = DelisaRed.copy(alpha = 0.1f)),
                 enabled = enabled,
                 onClick = onClick
             ),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = if (enabled) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

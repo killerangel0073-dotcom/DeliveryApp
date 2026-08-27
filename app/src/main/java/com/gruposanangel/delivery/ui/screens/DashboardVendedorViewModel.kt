@@ -53,7 +53,8 @@ data class DashboardVendedorUiState(
     val fechaInicio: Long = 0L, // 🔥 Inicializar en 0 para disparar carga por defecto
     val fechaFin: Long = 0L,
     val numDiasFiltro: Int = 1,
-    val error: String? = null
+    val error: String? = null,
+    val isRefreshing: Boolean = false
 )
 
 data class PerfilBreakdown(
@@ -640,6 +641,49 @@ class DashboardVendedorViewModel(
             } catch (e: Exception) {
                 Log.e("DashboardVM", "Error registrando gasto", e)
                 _uiState.update { it.copy(isLoading = false, error = "Error al guardar gasto: ${e.message}") }
+            }
+        }
+    }
+
+    /**
+     * Fuerza una sincronización manual completa (Pull-to-refresh)
+     */
+    fun refresh(context: android.content.Context) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true) }
+            
+            try {
+                // 1. Lanzar Blindaje Maestro (90 días)
+                val usuario = usuarioRepository.obtenerUsuarioActual()
+                val uid = usuario?.uid ?: userId
+                val puesto = usuario?.puestoTrabajo?.trim() ?: ""
+                val esAdmin = puesto.contains("CEO") || puesto.contains("GERENTE") || puesto.contains("SUPERVISOR") || puesto.contains("ADMIN")
+                
+                val syncManager = com.gruposanangel.delivery.SyncManager(
+                    ventaRepository = ventaRepository,
+                    gastoRepository = gastoRepository,
+                    clienteRepository = com.gruposanangel.delivery.data.RepositoryCliente(com.gruposanangel.delivery.data.AppDatabase.getDatabase(context).clienteDao()),
+                    inventarioRepository = inventarioRepository,
+                    usuarioRepository = usuarioRepository,
+                    context = context
+                )
+                
+                // Re-lanzar Worker para asegurar persistencia
+                syncManager.lanzarSincronizacionMaestraWorker(uid, esAdmin)
+
+                // 2. Forzar descarga inmediata de ventas del día
+                val almid = usuario?.ultimoAlmacenNombre ?: ""
+                ventaRepository.descargarVentasDia(if (esAdmin) "" else uid, almid)
+                
+                // 3. Forzar descarga de inventario
+                inventarioRepository.descargarProductosFirebase(uid)
+
+                // Simular un tiempo mínimo de carga para UX
+                delay(800)
+            } catch (e: Exception) {
+                Log.e("DashboardVM", "Error en refresh manual: ${e.message}")
+            } finally {
+                _uiState.update { it.copy(isRefreshing = false) }
             }
         }
     }

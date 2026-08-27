@@ -36,6 +36,9 @@ interface ProductoDao {
     @Query("UPDATE productos SET cantidadDisponible = :cantidad WHERE id = :id")
     suspend fun updateCantidadDisponible(id: String, cantidad: Int)
 
+    @Query("SELECT * FROM productos WHERE id LIKE '%_' || :almacenNombre")
+    suspend fun getProductosPorAlmacen(almacenNombre: String): List<ProductoEntity>
+
 
     @Query("UPDATE productos SET imagenUrl = :url WHERE id = :id")
     suspend fun actualizarFotoLocal(id: String, url: String)

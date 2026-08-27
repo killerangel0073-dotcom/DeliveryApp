@@ -18,8 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.ripple.rememberRipple
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +41,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import com.gruposanangel.delivery.R
 import com.gruposanangel.delivery.data.AppDatabase
 import com.gruposanangel.delivery.data.VentaEntity
 import com.gruposanangel.delivery.VentaRepository
@@ -158,17 +160,23 @@ fun Pantalla_Dashboard_Admin(
 
     val uiState by viewModel.uiState.collectAsState()
 
-    DashboardContent(
-        uiState = uiState,
-        impresoraBluetooth = impresoraBluetooth,
-        onImpresoraSeleccionada = onImpresoraSeleccionada,
-        onDateRangeSelected = { inicio, fin -> viewModel.cargarDatosDashboardRango(inicio, fin) },
-        onNavigate = { route -> navController.navigate(route) },
-        onAnalyticsClick = { start, end -> navController.navigate("analytics_admin/$start/$end") },
-        onSanearAlmacen = { viewModel.sanearPorAlmacen() },
-        onSanearCliente = { viewModel.sanearPorCliente() },
-        onResetMsg = { viewModel.resetMigrationMessage() }
-    )
+    PullToRefreshBox(
+        isRefreshing = uiState.isRefreshing,
+        onRefresh = { viewModel.refresh() },
+        modifier = Modifier.fillMaxSize()
+    ) {
+        DashboardContent(
+            uiState = uiState,
+            impresoraBluetooth = impresoraBluetooth,
+            onImpresoraSeleccionada = onImpresoraSeleccionada,
+            onDateRangeSelected = { inicio, fin -> viewModel.cargarDatosDashboardRango(inicio, fin) },
+            onNavigate = { route -> navController.navigate(route) },
+            onAnalyticsClick = { start, end -> navController.navigate("analytics_admin/$start/$end") },
+            onSanearAlmacen = { viewModel.sanearPorAlmacen() },
+            onSanearCliente = { viewModel.sanearPorCliente() },
+            onResetMsg = { viewModel.resetMigrationMessage() }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -643,7 +651,7 @@ fun DashboardContent(
                     item { AccionCard("Finanzas", Icons.Default.AccountBalanceWallet, Color(0xFF4CAF50), Modifier.width(100.dp)) { showPasswordDialog = true } }
                     item { AccionCard("Cargas", Icons.Default.Category, Color(0xFF607D8B), Modifier.width(100.dp)) { onNavigate("LISTA PRODUCTOS") } }
                     item { AccionCard("Arqueo", Icons.Default.Analytics, Color(0xFFE91E63), Modifier.width(100.dp)) { onNavigate("PANTALLA_ARQUEO") } }
-                    item { AccionCard("Rutas", Icons.AutoMirrored.Filled.AltRoute, Color(0xFFFF9800), Modifier.width(100.dp)) { onNavigate("ADMIN_RUTAS") } }
+                    item { AccionCard("Itinerarios", Icons.AutoMirrored.Filled.AltRoute, Color(0xFFFF9800), Modifier.width(100.dp)) { onNavigate("ADMIN_RUTAS") } }
                     item { AccionCard("Usuarios", Icons.Default.People, Color(0xFF9C27B0), Modifier.width(100.dp)) { onNavigate("ADMIN_USUARIOS") } }
                     item { AccionCard("Almacenes", Icons.Default.Warehouse, Color(0xFFFF5722), Modifier.width(100.dp)) { onNavigate("ADMIN_ALMACENES") } }
                     item { AccionCard("Auditorías", Icons.Default.FactCheck, Color(0xFF607D8B), Modifier.width(100.dp)) { onNavigate("HISTORIAL_CARGAS") } }
@@ -692,7 +700,7 @@ fun AccionCard(titulo: String, icon: ImageVector, color: Color, modifier: Modifi
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(targetValue = if (isPressed) 0.92f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessLow), label = "accionCardScale")
-    Card(modifier = modifier.height(90.dp).graphicsLayer { scaleX = scale; scaleY = scale }.shadow(2.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)).clickable(interactionSource = interactionSource, indication = rememberRipple(bounded = true, color = color, radius = 60.dp), onClick = onClick), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    Card(modifier = modifier.height(90.dp).graphicsLayer { scaleX = scale; scaleY = scale }.shadow(2.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)).clickable(interactionSource = interactionSource, indication = ripple(color = color), onClick = onClick), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) { Icon(icon, null, tint = color, modifier = Modifier.size(28.dp)); Spacer(Modifier.height(4.dp)); Text(titulo, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
@@ -702,7 +710,7 @@ fun ResumenTotalCard(total: Double, tickets: Int, promedio: Double, formato: Num
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(targetValue = if (isPressed) 0.97f else 1f, animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessLow), label = "totalCardScale")
-    Card(modifier = modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }.shadow(8.dp, RoundedCornerShape(24.dp)).clip(RoundedCornerShape(24.dp)).clickable(interactionSource = interactionSource, indication = rememberRipple(bounded = true, color = Color.White), onClick = onClick), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = DelisaRed)) {
+    Card(modifier = modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }.shadow(8.dp, RoundedCornerShape(24.dp)).clip(RoundedCornerShape(24.dp)).clickable(interactionSource = interactionSource, indication = ripple(color = Color.White), onClick = onClick), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = DelisaRed)) {
         Box(modifier = Modifier.fillMaxWidth().background(Brush.verticalGradient(colors = listOf(DelisaRed, DelisaRedDark))).padding(24.dp)) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.TrendingUp, null, tint = Color.White, modifier = Modifier.size(32.dp)); Text("VENTA TOTAL DEL DÍA", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.Bold); Text(formato.format(total), color = Color.White, fontSize = 38.sp, fontWeight = FontWeight.Black); Spacer(Modifier.height(16.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
@@ -715,62 +723,188 @@ fun ResumenTotalCard(total: Double, tickets: Int, promedio: Double, formato: Num
     }
 }
 
+fun formatRelativeTime(timestamp: Long): String {
+    val ahora = System.currentTimeMillis()
+    val diff = ahora - timestamp
+    
+    val mins = (diff / 60_000).toInt()
+    val horas = (mins / 60)
+    val dias = (horas / 24)
+    val semanas = (dias / 7)
+
+    return when {
+        diff < 60_000 -> "Justo ahora"
+        diff < 3600_000 -> "Hace $mins min"
+        horas < 24 -> {
+            val rMins = mins % 60
+            if (rMins > 0) "Hace $horas h y $rMins min" else "Hace $horas h"
+        }
+        dias < 7 -> {
+            val rHoras = horas % 24
+            if (rHoras > 0) "Hace $dias d y $rHoras h" else "Hace $dias d"
+        }
+        else -> {
+            val rDias = dias % 7
+            if (rDias > 0) "Hace $semanas sem y $rDias d" else "Hace $semanas sem"
+        }
+    }
+}
+
 @Composable
 fun VendedorCard(seller: SellerSummary, formato: NumberFormat, onClick: () -> Unit, onPhotoClick: (String) -> Unit, modifier: Modifier = Modifier) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(targetValue = if (isPressed) 0.98f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy), label = "vendedorCardScale")
-    Card(modifier = modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }.shadow(4.dp, RoundedCornerShape(20.dp)).clip(RoundedCornerShape(20.dp)).clickable(interactionSource = interactionSource, indication = rememberRipple(bounded = true, color = DelisaRed.copy(alpha = 0.1f)), onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val photoInteractionSource = remember { MutableInteractionSource() }
-                val isPhotoPressed by photoInteractionSource.collectIsPressedAsState()
-                val photoScale by animateFloatAsState(targetValue = if (isPhotoPressed) 1.3f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessLow), label = "photoScale")
-                val infiniteTransition = rememberInfiniteTransition(label = "photoEffect")
-                val glowAlpha by infiniteTransition.animateFloat(initialValue = 0.6f, targetValue = 0f, animationSpec = infiniteRepeatable(tween(1400, easing = LinearOutSlowInEasing), RepeatMode.Restart), label = "glowAlpha")
-                val glowScale by infiniteTransition.animateFloat(initialValue = 1f, targetValue = 1.8f, animationSpec = infiniteRepeatable(tween(1400, easing = LinearOutSlowInEasing), RepeatMode.Restart), label = "glowScale")
-                val rotation by infiniteTransition.animateFloat(initialValue = 0f, targetValue = 360f, animationSpec = infiniteRepeatable(tween(3000, easing = LinearEasing)), label = "rotation")
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(56.dp)) {
-                    if (seller.estaEnRuta) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "photoEffect")
-                        val rotation by infiniteTransition.animateFloat(initialValue = 0f, targetValue = 360f, animationSpec = infiniteRepeatable(tween(3000, easing = LinearEasing)), label = "rotation")
-                        
-                        Box(modifier = Modifier.size(54.dp).graphicsLayer { rotationZ = rotation }.background(Brush.sweepGradient(listOf(DelisaRed, Color.Transparent, DelisaRed)), CircleShape))
-                    }
-                    Box(contentAlignment = Alignment.BottomEnd, modifier = Modifier.graphicsLayer { scaleX = photoScale; scaleY = photoScale }.size(44.dp).shadow(if (isPhotoPressed) 12.dp else 2.dp, RoundedCornerShape(12.dp), spotColor = DelisaRed).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surface).clickable(interactionSource = photoInteractionSource, indication = rememberRipple(bounded = false, radius = 30.dp, color = DelisaRed), onClick = { onPhotoClick(seller.uid) })) {
-                        if (seller.photoUrl.isNotEmpty()) { 
-                            AsyncImage(
-                                model = coil.request.ImageRequest.Builder(LocalContext.current)
-                                    .data(seller.photoUrl)
-                                    .crossfade(200)
-                                    .diskCachePolicy(coil.request.CachePolicy.ENABLED)
-                                    .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
-                                    .build(), 
-                                contentDescription = null, 
-                                contentScale = ContentScale.Crop, 
-                                modifier = Modifier.fillMaxSize()
-                            ) 
+    
+    // 🔥 CALCULO DE ESTADO ONLINE AL INICIO PARA REUTILIZAR
+    val ahora = System.currentTimeMillis()
+    val tiempoSinPulso = if (seller.lastSeen != null) ahora - seller.lastSeen else Long.MAX_VALUE
+    val estaOnline = tiempoSinPulso < 300_000 // 5 minutos
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(4.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(
+                interactionSource = interactionSource, 
+                indication = ripple(color = DelisaRed.copy(alpha = 0.1f)), 
+                onClick = onClick
+            ), 
+        shape = RoundedCornerShape(20.dp), 
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // ℹ️ CONTENIDO PRINCIPAL
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val photoInteractionSource = remember { MutableInteractionSource() }
+                    val isPhotoPressed by photoInteractionSource.collectIsPressedAsState()
+                    val photoScale by animateFloatAsState(targetValue = if (isPhotoPressed) 1.3f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessLow), label = "photoScale")
+                    
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(56.dp)) {
+                        if (seller.estaEnRuta) {
+                            val infiniteTransition = rememberInfiniteTransition(label = "photoEffect")
+                            val rotation by infiniteTransition.animateFloat(initialValue = 0f, targetValue = 360f, animationSpec = infiniteRepeatable(tween(3000, easing = LinearEasing)), label = "rotation")
+                            Box(modifier = Modifier.size(54.dp).graphicsLayer { rotationZ = rotation }.background(Brush.sweepGradient(listOf(DelisaRed, Color.Transparent, DelisaRed)), CircleShape))
                         }
-                        else { Box(modifier = Modifier.fillMaxSize().background(DelisaRed.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.Group, null, tint = DelisaRed, modifier = Modifier.size(24.dp)) } }
-                        Box(modifier = Modifier.offset(x = 3.dp, y = 3.dp).size(14.dp).background(MaterialTheme.colorScheme.surface, CircleShape).padding(2.dp)) { Box(modifier = Modifier.fillMaxSize().background(if (seller.estaEnRuta) DelisaGreen else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape)) }
+                        Box(contentAlignment = Alignment.BottomEnd, modifier = Modifier.graphicsLayer { scaleX = photoScale; scaleY = photoScale }.size(44.dp).shadow(if (isPhotoPressed) 12.dp else 2.dp, RoundedCornerShape(12.dp), spotColor = DelisaRed).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surface).clickable(interactionSource = photoInteractionSource, indication = ripple(bounded = false, color = DelisaRed), onClick = { onPhotoClick(seller.uid) })) {
+                            val context = LocalContext.current
+                            val fotoSource = remember(seller.localPhotoPath, seller.photoUrl) {
+                                if (!seller.localPhotoPath.isNullOrEmpty()) {
+                                    val f = java.io.File(seller.localPhotoPath)
+                                    if (f.exists()) f else seller.photoUrl
+                                } else {
+                                    seller.photoUrl
+                                }
+                            }
+
+                            if (seller.photoUrl.isNotEmpty() || !seller.localPhotoPath.isNullOrEmpty()) { 
+                                AsyncImage(
+                                    model = coil.request.ImageRequest.Builder(context)
+                                        .data(fotoSource)
+                                        .crossfade(200)
+                                        .placeholder(R.drawable.repartidor)
+                                        .error(R.drawable.repartidor)
+                                        .build(), 
+                                    contentDescription = null, 
+                                    contentScale = ContentScale.Crop, 
+                                    modifier = Modifier.fillMaxSize()
+                                ) 
+                            } else { 
+                                Box(modifier = Modifier.fillMaxSize().background(DelisaRed.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.Group, null, tint = DelisaRed, modifier = Modifier.size(24.dp)) } 
+                            }
+                            Box(modifier = Modifier.offset(x = 3.dp, y = 3.dp).size(14.dp).background(MaterialTheme.colorScheme.surface, CircleShape).padding(2.dp)) { Box(modifier = Modifier.fillMaxSize().background(if (seller.estaEnRuta) DelisaGreen else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape)) }
+                        }
+                    }
+                    
+                    Spacer(Modifier.width(12.dp))
+                    
+                    Column(Modifier.weight(1f)) { 
+                        Text(seller.rutaNombre, fontWeight = FontWeight.Black, fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurface)
+                        
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                            Box(modifier = Modifier.size(6.dp).shadow(if (estaOnline) 4.dp else 0.dp, CircleShape, spotColor = DelisaGreen).clip(CircleShape).background(if (estaOnline) DelisaGreen else Color.Gray))
+                            Spacer(Modifier.width(6.dp))
+                            val statusText = if (estaOnline) "EN LÍNEA" else "SIN SEÑAL"
+                            val timeAgo = if (seller.lastSeen != null) formatRelativeTime(seller.lastSeen) else "Sin reporte"
+                            Text(text = "$statusText • $timeAgo", fontSize = 10.sp, color = if (estaOnline) DelisaGreenDark else Color.Gray, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Text(formato.format(seller.totalVendido), fontWeight = FontWeight.Black, color = DelisaRed, fontSize = 20.sp)
+                }
+                
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant, thickness = 1.dp)
+                Spacer(Modifier.height(16.dp))
+                
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) { 
+                    MetricItem("CLIENTES", "${seller.clientesConVenta}", Modifier.weight(1f))
+                    MetricDivider()
+                    MetricItem("TICKET PROM.", formato.format(seller.ticketPromedio), Modifier.weight(1.3f))
+                    MetricDivider()
+                    MetricItem("VENTAS", "${seller.totalTicketsActivos}", Modifier.weight(1f)) 
+                }
+                
+                val mostrarBreakdown = seller.perfilesVenta.size > 1 || seller.perfilesVenta.any { it.nombre.trim().equals("Frituras", ignoreCase = true) }
+                if (mostrarBreakdown) { 
+                    Spacer(Modifier.height(16.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(12.dp))
+                    BreakdownPerfiles(breakdown = seller.breakdown, formato = formato, mostrarTitulo = false, compacto = true) 
+                }
+            }
+
+            // 🔥 PORCENTAJE DE BATERÍA MINIMALISTA
+            if (seller.bateria != null) {
+                Surface(
+                    color = if (seller.estaCargando) DelisaBlue.copy(alpha = 0.1f) else Color.Transparent,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.padding(top = 0.dp, start = 2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        if (seller.estaCargando) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = null,
+                                tint = DelisaBlue,
+                                modifier = Modifier.size(10.dp)
+                            )
+                            Spacer(Modifier.width(2.dp))
+                        }
+                        Text(
+                            text = "${seller.bateria}%",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                            color = when {
+                                !estaOnline -> Color.Gray
+                                seller.estaCargando -> DelisaBlue
+                                seller.bateria < 20 -> DelisaRed
+                                seller.bateria < 50 -> WarningOrange
+                                else -> DelisaGreen
+                            }
+                        )
                     }
                 }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) { Text(seller.rutaNombre, fontWeight = FontWeight.Black, fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurface); Text(text = if (seller.estaEnRuta) "RUTA ACTIVA" else "JORNADA DETENIDA", fontSize = 9.sp, color = if (seller.estaEnRuta) DelisaGreenDark else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp) }
-                Text(formato.format(seller.totalVendido), fontWeight = FontWeight.Black, color = DelisaRed, fontSize = 20.sp)
             }
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant, thickness = 1.dp)
-            Spacer(Modifier.height(16.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) { MetricItem("CLIENTES", "${seller.clientesConVenta}", Modifier.weight(1f)); MetricDivider(); MetricItem("TICKET PROM.", formato.format(seller.ticketPromedio), Modifier.weight(1.3f)); MetricDivider(); MetricItem("VENTAS", "${seller.totalTicketsActivos}", Modifier.weight(1f)) }
-            if (seller.perfilesVenta.size > 1) { Spacer(Modifier.height(16.dp)); HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)); Spacer(Modifier.height(12.dp)); BreakdownPerfiles(breakdown = seller.breakdown, formato = formato, mostrarTitulo = false, compacto = true) }
         }
     }
 }
 
 @Composable
 fun MetricItem(label: String, value: String, modifier: Modifier) {
-    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) { Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Black); Spacer(Modifier.height(4.dp)); Text(value, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.ExtraBold) }
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) { 
+        Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Black)
+        Spacer(Modifier.height(4.dp))
+        Text(value, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.ExtraBold) 
+    }
 }
 
 @Composable
@@ -783,7 +917,7 @@ fun CardVentaAdmin(venta: VentaEntity, formato: NumberFormat, fHora: SimpleDateF
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(targetValue = if (isPressed) 0.97f else 1f, label = "ventaCardScale")
-    Card(modifier = Modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }.shadow(2.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)).clickable(interactionSource = interactionSource, indication = rememberRipple(bounded = true, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.1f)), onClick = onClick), shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = if (venta.estado == "CANCELADA") MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface)) {
+    Card(modifier = Modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }.shadow(2.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)).clickable(interactionSource = interactionSource, indication = ripple(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.1f)), onClick = onClick), shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = if (venta.estado == "CANCELADA") MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface)) {
         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             val icon = if (venta.estado == "CANCELADA") Icons.Default.Cancel else Icons.Default.Payments
             val tint = if (venta.estado == "CANCELADA") DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant

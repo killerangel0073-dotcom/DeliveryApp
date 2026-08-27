@@ -103,8 +103,9 @@ fun PantallaInventarioContent(
     var verDanado by remember { mutableStateOf(false) }
     val productosAMostrar = if (verDanado) uiState.productosDanados else uiState.productos
     
-    val totalProductos = productosAMostrar.sumOf { it.cantidad }
-    val valorTotal = productosAMostrar.sumOf { it.cantidad * it.precio }
+    // 🔥 OPTIMIZACIÓN: Los totales ya vienen calculados del ViewModel para mayor fluidez
+    val totalProductos = if (verDanado) productosAMostrar.sumOf { it.cantidad } else uiState.totalPiezas
+    val valorTotal = if (verDanado) productosAMostrar.sumOf { it.cantidad * it.precio } else uiState.valorTotal
 
     val listState = rememberLazyListState()
 
@@ -215,6 +216,7 @@ fun PantallaInventarioContent(
                     val msg = if (verDanado) "Sin devoluciones registradas" else "Sin stock disponible"
                     Text(msg, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
                 } else {
+                    // 🔥 OPTIMIZACIÓN: Agrupamiento eficiente por categorías
                     val productosPorCategoria = remember(productosAMostrar) {
                         productosAMostrar.groupBy { it.categoria }
                     }
@@ -274,7 +276,7 @@ fun AdminInventoryHeader(
                 .shadow(if (isPressed) 2.dp else 4.dp, RoundedCornerShape(16.dp))
                 .clickable(
                     interactionSource = interactionSource,
-                    indication = androidx.compose.material.ripple.rememberRipple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
+                    indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
                     onClick = { expanded = true }
                 ),
             shape = RoundedCornerShape(16.dp),
@@ -400,7 +402,7 @@ fun TabSelectorInventario(seleccionado: Boolean, label: String, onToggle: (Boole
                 .background(if (!seleccionado) MaterialTheme.colorScheme.surface else Color.Transparent)
                 .clickable(
                     interactionSource = interactionSourceLeft,
-                    indication = androidx.compose.material.ripple.rememberRipple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
+                    indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
                     onClick = { onToggle(false) }
                 ),
             contentAlignment = Alignment.Center
@@ -421,7 +423,7 @@ fun TabSelectorInventario(seleccionado: Boolean, label: String, onToggle: (Boole
                 .background(if (seleccionado) MaterialTheme.colorScheme.surface else Color.Transparent)
                 .clickable(
                     interactionSource = interactionSourceRight,
-                    indication = androidx.compose.material.ripple.rememberRipple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
+                    indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
                     onClick = { onToggle(true) }
                 ),
             contentAlignment = Alignment.Center

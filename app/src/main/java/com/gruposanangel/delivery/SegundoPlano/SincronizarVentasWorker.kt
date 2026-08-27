@@ -65,9 +65,15 @@ class SincronizarVentasWorker(
 
             // 🔥 3. Subida en Ráfaga de Ventas Nuevas
             for (venta in pendientes) {
-                // ... (resto del código igual)
-                // Detener si el Worker ha sido cancelado
                 if (isStopped) return Result.retry()
+
+                // 🛡️ VALIDACIÓN DE IDEMPOTENCIA: Si ya tiene firestoreId pero está como pendiente,
+                // significa que la subida fue exitosa en un intento previo pero falló la marca local.
+                if (!venta.firestoreId.isNullOrEmpty()) {
+                    Log.i("SyncWorker", "Ticket ${venta.id} ya tiene firestoreId (${venta.firestoreId}). Marcando como sincronizado localmente.")
+                    ventaRepo.marcarVentaConFirestoreId(venta.id, venta.firestoreId)
+                    continue
+                }
 
                 val detalles = ventaRepo.obtenerDetallesDeVenta(venta.id)
                 val productos = detalles.map {
@@ -109,9 +115,19 @@ class SincronizarVentasWorker(
                         fecha = venta.fecha,
                         motivoVisita = venta.motivoVisita
                     )
+                } catch (e: java.net.SocketTimeoutException) {
+                    val errorMsg = "Tiempo de espera agotado (Timeout)"
+                    Log.e("SyncWorker", "Timeout en ticket ${venta.id}")
+                    db.VentaDao().registrarIntentoFallido(venta.id, errorMsg)
+                    return Result.retry()
+                } catch (e: java.io.IOException) {
+                    val errorMsg = "Error de red/conectividad: ${e.message}"
+                    Log.e("SyncWorker", "IO Error en ticket ${venta.id}: ${e.message}")
+                    db.VentaDao().registrarIntentoFallido(venta.id, errorMsg)
+                    return Result.retry()
                 } catch (e: Exception) {
-                    val errorMsg = e.message ?: "Error de conexión"
-                    Log.e("SyncWorker", "Error de red al sincronizar ticket ${venta.id}: $errorMsg")
+                    val errorMsg = "Error inesperado: ${e.message ?: "Error desconocido"}"
+                    Log.e("SyncWorker", "Error crítico en ticket ${venta.id}: $errorMsg")
                     db.VentaDao().registrarIntentoFallido(venta.id, errorMsg)
                     return Result.retry()
                 }

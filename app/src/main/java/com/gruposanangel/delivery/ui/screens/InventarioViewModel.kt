@@ -24,6 +24,8 @@ data class InventarioUiState(
     val rutaAsignada: String? = null,
     val productos: List<Plantilla_Producto> = emptyList(),
     val productosDanados: List<Plantilla_Producto> = emptyList(),
+    val totalPiezas: Int = 0,
+    val valorTotal: Double = 0.0,
     val notificaciones: List<Notificacion> = emptyList(),
     val error: String? = null,
     val puestoTrabajo: String? = null,
@@ -49,14 +51,112 @@ class InventarioViewModel(
     private var notificationsListener: ListenerRegistration? = null
     private var selectedWarehouseListener: ListenerRegistration? = null 
     
+    // 🔥 CACHÉ REACTIVO DEL CATÁLOGO (Room)
+    private val _catalogo = MutableStateFlow<Map<String, ProductoEntity>>(emptyMap())
+    
+    // 🔥 ESTADO DE STOCK REMOTO (Para combinar con catálogo)
+    private val _stockRemoto = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private val _stockDanadoRemoto = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private val _impactoDanadoLocal = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    private var selectedDanadoListener: ListenerRegistration? = null
+
     private val formatoFecha = SimpleDateFormat(
         "EEEE, dd 'de' MMMM 'de' yyyy, hh:mm a", 
         Locale("es", "MX")
     )
 
-    private var lastSnapshot: com.google.firebase.firestore.QuerySnapshot? = null
-
     init {
+        // 1. Observar Catálogo Local (Single Source of Truth para Metadatos)
+        inventarioRepo.obtenerProductosLocal()
+            .onEach { entities ->
+                _catalogo.value = entities.associateBy { it.productoId }
+            }
+            .launchIn(viewModelScope)
+
+        // 2. Combinar Catálogo + Stock (Remoto o Local) + Perfil
+        combine(
+            _catalogo,
+            _stockRemoto,
+            _stockDanadoRemoto,
+            _impactoDanadoLocal,
+            inventarioRepo.obtenerProductosLocal(), // Para stock local de vendedores
+            _uiState.map { it.perfilSeleccionado }.distinctUntilChanged(),
+            _uiState.map { it.almacenSeleccionado }.distinctUntilChanged(),
+            _uiState.map { it.esVistaGlobal }.distinctUntilChanged()
+        ) { args: Array<Any?> ->
+            val catalogo = args[0] as Map<String, ProductoEntity>
+            val stockRemoto = args[1] as Map<String, Int>
+            val stockDanadoRemoto = args[2] as Map<String, Int>
+            val impactoLocal = args[3] as Map<String, Int>
+            val stockLocal = args[4] as List<ProductoEntity>
+            val perfilActivo = args[5] as? com.gruposanangel.delivery.data.PerfilVenta
+            val almacenActual = args[6] as? String
+            val esGlobal = args[7] as Boolean
+
+            if (almacenActual == null) return@combine
+
+            val isAdmin = _uiState.value.isAdmin
+            
+            // --- PROCESAR BUENOS ---
+            val productosFinales = if (esGlobal || (isAdmin && almacenActual != _uiState.value.rutaAsignada)) {
+                stockRemoto.mapNotNull { (prodId, cant) ->
+                    val info = catalogo[prodId] ?: return@mapNotNull null
+                    if (!cumplePerfil(info.marca, info.categoria, perfilActivo)) return@mapNotNull null
+                    if (almacenActual != "Almacen Huasteca" && !esGlobal && cant <= 0) return@mapNotNull null
+                    Plantilla_Producto(
+                        id = prodId, nombre = info.nombre, precio = info.precio, cantidad = cant,
+                        imagenUrl = info.imagenUrl ?: "", marca = info.marca, categoria = info.categoria
+                    )
+                }
+            } else {
+                stockLocal
+                    .filter { it.id.contains(almacenActual) }
+                    .filter { cumplePerfil(it.marca, it.categoria, perfilActivo) }
+                    .filter { 
+                        val esHuasteca = almacenActual == "Almacen Huasteca"
+                        if (esHuasteca) true else it.cantidadDisponible > 0
+                    }
+                    .map { entity ->
+                        Plantilla_Producto(
+                            id = entity.id, nombre = entity.nombre, precio = entity.precio,
+                            cantidad = entity.cantidadDisponible, imagenUrl = entity.imagenUrl ?: "",
+                            marca = entity.marca, categoria = entity.categoria
+                        )
+                    }
+            }
+
+            // --- PROCESAR DAÑADOS (Reactivo: Nube + Impacto Local) ---
+            val danadosFinales = if (esGlobal) emptyList() else {
+                val combinedDanado = stockDanadoRemoto.toMutableMap()
+                impactoLocal.forEach { (id, cant) ->
+                    combinedDanado[id] = (combinedDanado[id] ?: 0) + cant
+                }
+
+                combinedDanado.mapNotNull { (prodId, cant) ->
+                    val info = catalogo[prodId] ?: return@mapNotNull null
+                    if (!cumplePerfil(info.marca, info.categoria, perfilActivo)) return@mapNotNull null
+                    if (almacenActual != "Almacen Huasteca" && cant <= 0) return@mapNotNull null
+                    Plantilla_Producto(
+                        id = prodId, nombre = info.nombre, precio = info.precio, cantidad = cant,
+                        imagenUrl = info.imagenUrl ?: "", marca = info.marca, categoria = info.categoria
+                    )
+                }
+            }
+
+            val ordenados = productosFinales.sortedWith(compareBy({ it.categoria }, { it.nombre }))
+            val totalPiezas = ordenados.sumOf { it.cantidad }
+            val valorTotal = ordenados.sumOf { it.cantidad * it.precio }
+
+            _uiState.update { it.copy(
+                productos = ordenados,
+                productosDanados = danadosFinales.sortedWith(compareBy({ it.categoria }, { it.nombre })),
+                totalPiezas = totalPiezas,
+                valorTotal = valorTotal,
+                isLoading = false 
+            ) }
+        }.launchIn(viewModelScope)
+
         usuarioRepo.getUsuarioActual()
             .onEach { usuario ->
                 if (usuario != null) {
@@ -127,7 +227,6 @@ class InventarioViewModel(
                         } else if (!nombreAlmacen.isNullOrEmpty()) {
                             seleccionarAlmacen(nombreAlmacen)
                             escucharNotificaciones(nombreAlmacen)
-                            cargarStockDanado(nombreAlmacen)
                             observarMovimientosLocales(nombreAlmacen, usuario.uid)
                         }
                     }
@@ -142,67 +241,21 @@ class InventarioViewModel(
             }
         }
 
-        combine(
-            inventarioRepo.obtenerProductosLocal(),
-            _uiState.map { it.perfilSeleccionado }.distinctUntilChanged()
-        ) { entities, perfilActivo ->
-                val state = _uiState.value
-                val almacenActual = state.almacenSeleccionado
-                
-                // 🛡️ Filtro local solo para NO admins o si es su propio almacen
-                if (!state.esVistaGlobal && !almacenActual.isNullOrEmpty() && !state.isAdmin) {
-                    val predicate: (ProductoEntity) -> Boolean = { entidad ->
-                        if (perfilActivo == null || perfilActivo.id == "ALL") true
-                        else {
-                            perfilActivo.filtros.any { filtro ->
-                                val marcaMatch = entidad.marca.trim().equals(filtro.marca.trim(), ignoreCase = true)
-                                val categoriaMatch = if (filtro.categorias.isNotEmpty()) {
-                                    filtro.categorias.any { it.trim().equals(entidad.categoria.trim(), ignoreCase = true) }
-                                } else true
-                                marcaMatch && categoriaMatch
-                            }
-                        }
-                    }
+    }
 
-                    val modelos = entities
-                        .filter { it.id.contains(almacenActual) }
-                        .filter(predicate)
-                        .filter { 
-                            // 🔥 MODIFICACIÓN: Ocultar ceros para vendedores (excepto Huasteca)
-                            val esHuasteca = almacenActual == "Almacen Huasteca"
-                            if (esHuasteca) true else it.cantidadDisponible > 0
-                        }
-                        .map { entity ->
-                            Plantilla_Producto(
-                                id = entity.id,
-                                nombre = entity.nombre,
-                                precio = entity.precio,
-                                cantidad = entity.cantidadDisponible,
-                                imagenUrl = entity.imagenUrl ?: "",
-                                marca = entity.marca,
-                                categoria = entity.categoria
-                            )
-                        }
-                        .sortedWith(compareBy<Plantilla_Producto>({ it.categoria }, { it.nombre }))
-                    
-                    _uiState.update { it.copy(productos = modelos) }
-                    cargarStockDanado(almacenActual)
-                }
-            }
-            .launchIn(viewModelScope)
+    private fun cumplePerfil(marca: String, categoria: String, perfil: com.gruposanangel.delivery.data.PerfilVenta?): Boolean {
+        if (perfil == null || perfil.id == "ALL") return true
+        return perfil.filtros.any { filtro ->
+            val marcaMatch = marca.trim().equals(filtro.marca.trim(), ignoreCase = true)
+            val categoriaMatch = if (filtro.categorias.isNotEmpty()) {
+                filtro.categorias.any { it.trim().equals(categoria.trim(), ignoreCase = true) }
+            } else true
+            marcaMatch && categoriaMatch
+        }
     }
 
     fun seleccionarPerfil(perfil: com.gruposanangel.delivery.data.PerfilVenta) {
         _uiState.update { it.copy(perfilSeleccionado = perfil) }
-        
-        // 🔄 Si es admin o auditoría, refrescar stock inmediatamente con el nuevo perfil
-        if (_uiState.value.isAdmin) {
-            val almacen = _uiState.value.almacenSeleccionado
-            if (!almacen.isNullOrBlank() && almacen != "VISTA GLOBAL") {
-                lastSnapshot?.let { procesarStockSnapshot(it, almacen) }
-                cargarStockDanado(almacen)
-            }
-        }
     }
 
     private fun observarMovimientosLocales(almacen: String, vendedorId: String) {
@@ -212,10 +265,14 @@ class InventarioViewModel(
 
         inventarioRepo.obtenerMovimientosDesdeFlow(vendedorId, inicioHoy)
             .onEach { movimientos ->
-                val tieneDevoluciones = movimientos.any { it.almacenNombre == almacen && (it.tipo == "ENTRADA_MALO_DEVOLUCION" || it.tipo == "DEVOLUCION_DANIADO") }
-                if (tieneDevoluciones) {
-                    cargarStockDanado(almacen)
+                val mapaImpacto = mutableMapOf<String, Int>()
+                movimientos.forEach { m ->
+                    if (m.almacenNombre == almacen && (m.tipo == "ENTRADA_MALO_DEVOLUCION" || m.tipo == "DEVOLUCION_DANIADO")) {
+                        val baseId = m.productoId
+                        mapaImpacto[baseId] = (mapaImpacto[baseId] ?: 0) + m.cantidad
+                    }
                 }
+                _impactoDanadoLocal.value = mapaImpacto
             }
             .launchIn(viewModelScope)
     }
@@ -247,9 +304,12 @@ class InventarioViewModel(
 
     fun seleccionarAlmacen(almacen: String) {
         selectedWarehouseListener?.remove() 
+        selectedDanadoListener?.remove()
+        
         _uiState.update { it.copy(isLoading = true, almacenSeleccionado = almacen, esVistaGlobal = false) }
 
         if (_uiState.value.isAdmin) {
+            // ... (búsqueda de perfiles) ...
             viewModelScope.launch {
                 try {
                     Log.d("InventarioVM", "Iniciando búsqueda de perfiles para auditoría en: $almacen")
@@ -339,70 +399,29 @@ class InventarioViewModel(
                     _uiState.update { it.copy(isLoading = false, error = error.message) }
                     return@addSnapshotListener
                 }
-                
-                lastSnapshot = snapshot
                 procesarStockSnapshot(snapshot, almacen)
             }
+
+        // 🔥 Listener para Dañados (Reactivo)
+        selectedDanadoListener = db.collection("inventarioDanado")
+            .whereEqualTo("almacenNombre", almacen)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) return@addSnapshotListener
+                val stockMap = snapshot?.documents?.associate { 
+                    (it.getString("productoId") ?: it.id.substringBeforeLast("_")) to (it.getLong("cantidad")?.toInt() ?: 0)
+                } ?: emptyMap()
+                _stockDanadoRemoto.value = stockMap
+            }
+
         escucharNotificaciones(almacen)
     }
 
     private fun procesarStockSnapshot(snapshot: com.google.firebase.firestore.QuerySnapshot?, almacen: String) {
-        viewModelScope.launch {
-            try {
-                val catalogSnap = db.collection("producto").get().await()
-                val catalogo = catalogSnap.documents.associateBy { it.id }
-
-                val stockMap = snapshot?.documents?.associate { 
-                    (it.getString("productoId") ?: it.id.substringBeforeLast("_Vendedor").substringBeforeLast("_Almacen").substringBeforeLast("_")) to (it.getLong("cantidad")?.toInt() ?: 0)
-                } ?: emptyMap()
-
-                val productosStock = stockMap.mapNotNull { (prodId, cant) ->
-                    val info = catalogo[prodId]
-                    
-                    val pMarca = info?.getString("marca") ?: "Delisa"
-                    val pCat = info?.getString("categoria") ?: "General"
-                    val pNom = info?.getString("nombre") ?: "Producto Desconocido ($prodId)"
-                    val pPrec = (info?.get("precio") as? Number)?.toDouble() ?: 0.0
-                    val pImg = info?.getString("imagenUrl") ?: info?.getString("fotoUrl") ?: ""
-                    
-                    val perfil = _uiState.value.perfilSeleccionado
-                    
-                    val cumplePerfil = if (perfil == null || perfil.id == "ALL") true
-                    else {
-                        perfil.filtros.any { filtro ->
-                            val marcaMatch = pMarca.trim().equals(filtro.marca.trim(), ignoreCase = true)
-                            val categoriaMatch = if (filtro.categorias.isNotEmpty()) {
-                                filtro.categorias.any { it.trim().equals(pCat.trim(), ignoreCase = true) }
-                            } else true
-                            marcaMatch && categoriaMatch
-                        }
-                    }
-
-                    if (!cumplePerfil) return@mapNotNull null
-
-                    // 🔥 MODIFICACIÓN: Ocultar ceros para vendedores (excepto Huasteca)
-                    val esHuasteca = almacen == "Almacen Huasteca"
-                    if (!esHuasteca && cant <= 0) return@mapNotNull null
-
-                    Plantilla_Producto(
-                        id = prodId, 
-                        nombre = pNom, 
-                        precio = pPrec, 
-                        cantidad = cant, 
-                        cantidadDisponible = 0, 
-                        imagenUrl = pImg,
-                        marca = pMarca,
-                        categoria = pCat
-                    )
-                }.sortedWith(compareBy<Plantilla_Producto>({ it.categoria }, { it.nombre }))
-
-                _uiState.update { it.copy(productos = productosStock, isLoading = false) }
-                // Solo cargar dañados si el snapshot vino del almacén actual
-                if (_uiState.value.almacenSeleccionado == almacen) {
-                    cargarStockDanado(almacen)
-                }
-            } catch (e: Exception) { Log.e("InventarioVM", "Error procesando stock snapshot", e) }
-        }
+        val stockMap = snapshot?.documents?.associate { 
+            (it.getString("productoId") ?: it.id.substringBeforeLast("_Vendedor").substringBeforeLast("_Almacen").substringBeforeLast("_")) to (it.getLong("cantidad")?.toInt() ?: 0)
+        } ?: emptyMap()
+        
+        _stockRemoto.value = stockMap
     }
 
     fun activarVistaGlobal() {
@@ -417,78 +436,10 @@ class InventarioViewModel(
         viewModelScope.launch {
             try {
                 val globalStock = inventarioRepo.obtenerStockGlobal()
-                val catalogSnap = db.collection("producto").get().await()
-                val catalogo = catalogSnap.documents.associateBy { it.id }
-                
-                val productos = globalStock.mapNotNull { (prodId, cant) ->
-                    val info = catalogo[prodId]
-                    
-                    Plantilla_Producto(
-                        id = prodId, 
-                        nombre = info?.getString("nombre") ?: "Producto Desconocido ($prodId)", 
-                        precio = (info?.get("precio") as? Number)?.toDouble() ?: 0.0, 
-                        cantidad = cant, 
-                        cantidadDisponible = 0, 
-                        imagenUrl = info?.getString("imagenUrl") ?: info?.getString("fotoUrl") ?: "",
-                        marca = info?.getString("marca") ?: "Delisa",
-                        categoria = info?.getString("categoria") ?: "General"
-                    )
-                }.sortedWith(compareBy<Plantilla_Producto>({ it.categoria }, { it.nombre }))
-
-                _uiState.update { it.copy(productos = productos, productosDanados = emptyList(), isLoading = false) }
+                _stockRemoto.value = globalStock
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = e.message) }
             }
-        }
-    }
-
-    private fun cargarStockDanado(almacen: String) {
-        viewModelScope.launch {
-            try {
-                val danado = inventarioRepo.obtenerStockDanado(almacen)
-                val catalogSnap = db.collection("producto").get().await()
-                val catalogo = catalogSnap.documents.associateBy { it.id }
-                val perfil = _uiState.value.perfilSeleccionado
-
-                val lista = danado.mapNotNull { (prodId, cant) ->
-                    val info = catalogo[prodId]
-                    
-                    val pMarca = info?.getString("marca") ?: "Delisa"
-                    val pCat = info?.getString("categoria") ?: "General"
-                    val pNom = info?.getString("nombre") ?: "Producto Desconocido ($prodId)"
-                    val pPrec = (info?.get("precio") as? Number)?.toDouble() ?: 0.0
-                    val pImg = info?.getString("imagenUrl") ?: info?.getString("fotoUrl") ?: ""
-
-                    val cumplePerfil = if (perfil == null || perfil.id == "ALL") true
-                    else {
-                        perfil.filtros.any { filtro ->
-                            val marcaMatch = pMarca.trim().equals(filtro.marca.trim(), ignoreCase = true)
-                            val categoriaMatch = if (filtro.categorias.isNotEmpty()) {
-                                filtro.categorias.any { it.trim().equals(pCat.trim(), ignoreCase = true) }
-                            } else true
-                            marcaMatch && categoriaMatch
-                        }
-                    }
-
-                    if (!cumplePerfil) return@mapNotNull null
-
-                    // 🔥 MODIFICACIÓN: Ocultar ceros para vendedores (excepto Huasteca)
-                    val esHuasteca = almacen == "Almacen Huasteca"
-                    if (!esHuasteca && cant <= 0) return@mapNotNull null
-
-                    Plantilla_Producto(
-                        id = prodId, 
-                        nombre = pNom, 
-                        precio = pPrec, 
-                        cantidad = cant, 
-                        cantidadDisponible = 0, 
-                        imagenUrl = pImg,
-                        marca = pMarca,
-                        categoria = pCat
-                    )
-                }.sortedWith(compareBy<Plantilla_Producto>({ it.categoria }, { it.nombre }))
-                _uiState.update { it.copy(productosDanados = lista) }
-            } catch (e: Exception) { }
         }
     }
 
@@ -522,6 +473,7 @@ class InventarioViewModel(
         super.onCleared()
         notificationsListener?.remove()
         selectedWarehouseListener?.remove()
+        selectedDanadoListener?.remove()
     }
 }
 

@@ -250,7 +250,7 @@ class LiquidacionViewModel(
                         "productoId" to p.id,
                         "nombreProducto" to p.nombre,
                         "cantidad" to Math.abs(diferencial),
-                        "cantidadFisica" to fisico,
+                        "cantidadFisica" to fisico, // 🛡️ Verdad absoluta enviada al servidor
                         "cantidadTeorica" to teorico,
                         "tipo" to tipoAjuste,
                         "vendedorId" to uid,
@@ -268,8 +268,34 @@ class LiquidacionViewModel(
                     // 2. Poner en 0 el origen y sumar al destino en Liquidación.
                 }
 
+                // 2. GENERAR REPORTE DE LIQUIDACIÓN (Si aplica)
+                if (retornarABodega) {
+                    val piezasTotales = productosParaAjuste.sumOf { state.cantidadesAuditadas[it.id] ?: 0 }
+                    val valorTotal = productosParaAjuste.sumOf { (state.cantidadesAuditadas[it.id] ?: 0) * it.precio }
+                    val diferenciaTotal = productosParaAjuste.sumOf { ((state.cantidadesAuditadas[it.id] ?: 0) - (state.stockTeorico[it.id] ?: 0)) * it.precio }
+
+                    val reporteData = mapOf(
+                        "vendedorId" to uid,
+                        "vendedorNombre" to (user?.nombre ?: "Vendedor"),
+                        "almacenOrigen" to state.origen,
+                        "almacenDestino" to destinoFinal,
+                        "totalPiezas" to piezasTotales,
+                        "valorTotal" to valorTotal,
+                        "diferenciaMonetaria" to diferenciaTotal,
+                        "fecha" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                        "referenciaId" to arqueoId,
+                        "tipo" to "LIQUIDACION"
+                    )
+                    batch.set(db.collection("reportes_liquidacion").document(), reporteData)
+                }
+
                 batch.commit().await()
                 
+                // 🔥 MEJORA QUIRÚRGICA: Limpiar stock local inmediatamente si es liquidación
+                if (retornarABodega) {
+                    inventarioRepo.limpiarStockAlmacenLocal(state.origen)
+                }
+
                 prefs.edit().clear().apply()
                 _uiState.update { it.copy(isLoading = false, exito = true) }
                 onSuccess()

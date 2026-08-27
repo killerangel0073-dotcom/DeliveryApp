@@ -58,7 +58,7 @@ fun PantallaLoginPro(onLoginSuccess: () -> Unit) {
         PantallaLoginProContent(
             isLoading = uiState.isLoading,
             errorMessage = uiState.errorMessage,
-            onLoginClick = { em, pass -> viewModel.login(em, pass) },
+            onLoginClick = { em, pass -> viewModel.login(context, em, pass) },
             onLoginSuccess = onLoginSuccess,
             loginSuccessSignal = uiState.loginSuccess,
         )

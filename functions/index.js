@@ -12,10 +12,13 @@ const { enviarNotificacionUniversal } = require('./enviarNotificacionUniversal')
 const { onOrdenTransferenciaAceptadaConDetalle } = require('./onOrdenTransferenciaAceptadaConDetalle');
 const { notificarNuevaVenta } = require('./notificarNuevaVenta');
 const { procesarAjusteInventario } = require('./procesarAjusteInventario');
+const { notificarNuevaOrdenCarga } = require('./notificarNuevaOrdenCarga');
 const { auditarCambiosInventario } = require('./auditarCambiosInventario');
 const { anularVenta } = require('./anularVenta');
 const { onProductoUpdated } = require('./syncProductoNombre');
 const { actualizarValorClientes } = require('./actualizarValorClientes');
+const { notificarNuevoCliente } = require('./notificarNuevoCliente');
+const { notificarReporteArqueo, notificarReporteLiquidacion } = require('./notificarReportes');
 
 // EXPORTACIONES OFICIALES
 exports.registrarVenta = registrarVenta;
@@ -24,7 +27,11 @@ exports.enviarNotificacionUniversal = enviarNotificacionUniversal;
 exports.onOrdenTransferenciaAceptadaConDetalle = onOrdenTransferenciaAceptadaConDetalle;
 exports.procesarAjusteInventario = procesarAjusteInventario;
 exports.notificarNuevaVenta = notificarNuevaVenta;
+exports.notificarNuevaOrdenCarga = notificarNuevaOrdenCarga;
 exports.auditarCambiosInventario = auditarCambiosInventario;
 exports.anularVenta = anularVenta;
 exports.onProductoUpdated = onProductoUpdated;
 exports.actualizarValorClientes = actualizarValorClientes;
+exports.notificarNuevoCliente = notificarNuevoCliente;
+exports.notificarReporteArqueo = notificarReporteArqueo;
+exports.notificarReporteLiquidacion = notificarReporteLiquidacion;

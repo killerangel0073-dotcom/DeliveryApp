@@ -164,10 +164,21 @@ class RepositoryInventario(
         }
     }
 
-    private suspend fun obtenerAlmacenesConVentasPendientes(): Set<String> {
-        return ventaDao.obtenerVentasPendientes()
+    suspend fun limpiarStockAlmacenLocal(almacenNombre: String) {
+        val productos = productoDao.getProductosPorAlmacen(almacenNombre)
+        productos.forEach { 
+            productoDao.updateCantidadDisponible(it.id, 0)
+        }
+    }
+
+    private suspend fun obtenerAlmacenesConOperacionesPendientes(): Set<String> {
+        val almacenesConVentas = ventaDao.obtenerVentasPendientes()
             .mapNotNull { it.almacenId }
-            .toSet()
+        
+        val almacenesConMovimientos = movimientoInventarioDao?.obtenerMovimientosPendientes()
+            ?.mapNotNull { it.almacenNombre } ?: emptyList()
+            
+        return (almacenesConVentas + almacenesConMovimientos).toSet()
     }
 
     suspend fun descargarProductosFirebase(uid: String) {
@@ -214,8 +225,8 @@ class RepositoryInventario(
                 .whereIn("almacenNombre", listaAlmacenes)
                 .get().await()
             
-            // 🔥 CANDADO DE COLA: Identificar almacenes con ventas locales no sincronizadas
-            val almacenesBloqueados = obtenerAlmacenesConVentasPendientes()
+            // 🔥 CANDADO DE COLA: Identificar almacenes con operaciones locales no sincronizadas
+            val almacenesBloqueados = obtenerAlmacenesConOperacionesPendientes()
             
             val entities = snapshot.documents.mapNotNull { doc ->
                 val id = doc.id
@@ -312,7 +323,7 @@ class RepositoryInventario(
                         repositoryScope.launch {
                             try {
                                 // 🔥 CANDADO DE COLA (Sync Reactiva)
-                                val almacenesBloqueados = obtenerAlmacenesConVentasPendientes()
+                                val almacenesBloqueados = obtenerAlmacenesConOperacionesPendientes()
 
                                 val entities = snap.documents.mapNotNull { d ->
                                     val id = d.id

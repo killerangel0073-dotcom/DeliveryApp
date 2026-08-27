@@ -248,7 +248,9 @@ class LocationService : Service() {
                     lng = loc.longitude,
                     accuracy = loc.accuracy,
                     speed = velocidad,
+                    bearing = loc.bearing,
                     battery = BatteryState.state.value.level,
+                    isCharging = BatteryState.state.value.isCharging,
                     status = statusActual,
                     ruta = ruta
                 )
@@ -287,7 +289,9 @@ class LocationService : Service() {
         lng: Double,
         accuracy: Float,
         speed: Float,
+        bearing: Float,
         battery: Int,
+        isCharging: Boolean,
         status: String,
         ruta: String
     ) {
@@ -297,7 +301,9 @@ class LocationService : Service() {
             "longitude" to lng,
             "accuracy" to accuracy,
             "speed" to speed,
+            "bearing" to bearing,
             "battery" to battery,
+            "isCharging" to isCharging,
             "status" to status,
             "ruta" to ruta,
             "timestamp" to System.currentTimeMillis()

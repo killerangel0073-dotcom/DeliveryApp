@@ -26,7 +26,7 @@ class LoginViewModel(private val usuarioRepository: RepositoryUsuario) : ViewMod
     // checkUserSession se elimina porque la sesión ahora se gestiona 
     // de forma centralizada y reactiva en MainActivity.kt
 
-    fun login(email: String, password: String) {
+    fun login(context: android.content.Context, email: String, password: String) {
         if (email.isBlank() || password.isBlank()) {
             _uiState.update { it.copy(errorMessage = "Por favor, llena todos los campos") }
             return
@@ -40,7 +40,7 @@ class LoginViewModel(private val usuarioRepository: RepositoryUsuario) : ViewMod
                 val uid = usuarioRepository.login(email, password)
 
                 // 2. Sincronización inmediata con Room (Offline-First)
-                usuarioRepository.syncUsuario(uid)
+                usuarioRepository.syncUsuario(context, uid)
 
                 // 3. Registrar Token FCM para Notificaciones Push
                 FcmUtils.updateFcmToken(uid)

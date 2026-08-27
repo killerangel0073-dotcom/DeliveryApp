@@ -85,7 +85,8 @@ fun Pantalla_Gestion_Rutas(navController: NavController) {
             onSearchQueryChanged = { viewModel.onSearchQueryChanged(it) },
             onSave = { viewModel.guardarConfiguracionRuta() },
             onRefreshResumen = { viewModel.cargarResumenItinerarios() },
-            onMantenerClientes = { r, d, w -> viewModel.mantenerClientesCambiarParametros(r, d, w) }
+            onMantenerClientes = { r, d, w -> viewModel.mantenerClientesCambiarParametros(r, d, w) },
+            onClearAll = { viewModel.resetFiltros() }
         )
     }
 }
@@ -102,7 +103,8 @@ fun PantallaGestionRutasContent(
     onSearchQueryChanged: (String) -> Unit,
     onSave: () -> Unit,
     onRefreshResumen: () -> Unit = {},
-    onMantenerClientes: (String?, String?, String?) -> Unit = { _, _, _ -> }
+    onMantenerClientes: (String?, String?, String?) -> Unit = { _, _, _ -> },
+    onClearAll: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -116,7 +118,16 @@ fun PantallaGestionRutasContent(
     var showConfirmDialog by remember { mutableStateOf(false) }
     var showCopyDialog by remember { mutableStateOf<Pair<String, String>?>(null) } // Tipo a cambiar, Valor nuevo
 
-    var textFieldValue by remember { mutableStateOf(TextFieldValue(uiState.searchQuery)) }
+    // 🔥 FIX DEFINITIVO: Autoridad Local para el texto. 
+    // Solo se sincroniza hacia AFUERA (onSearchQueryChanged).
+    // Solo se resetea desde ADENTRO cuando el ViewModel dispara el gatillo de limpieza.
+    var textoBusqueda by remember { mutableStateOf("") }
+    
+    LaunchedEffect(uiState.searchResetTrigger) {
+        if (uiState.searchResetTrigger > 0) {
+            textoBusqueda = ""
+        }
+    }
     
     val hasSelection = uiState.selectedRutaBase != null && uiState.selectedDay != null && uiState.selectedWeek != null
 
@@ -168,7 +179,8 @@ fun PantallaGestionRutasContent(
 
     LaunchedEffect(clientesConCoordenadas, clientesSeleccionadosConCoordenadas, vistaMapa, uiState.selectedRutaBase, uiState.selectedDay, uiState.selectedWeek) {
         if (vistaMapa) {
-            val listaParaEncuadrar = if (clientesSeleccionadosConCoordenadas.isNotEmpty()) {
+            val esSeleccion = clientesSeleccionadosConCoordenadas.isNotEmpty()
+            val listaParaEncuadrar = if (esSeleccion) {
                 clientesSeleccionadosConCoordenadas
             } else {
                 clientesConCoordenadas
@@ -176,13 +188,30 @@ fun PantallaGestionRutasContent(
 
             if (listaParaEncuadrar.isNotEmpty()) {
                 try {
-                    val bounds = withContext(Dispatchers.Default) {
-                        val builder = LatLngBounds.Builder()
-                        listaParaEncuadrar.forEach { builder.include(LatLng(it.ubicacionLat, it.ubicacionLon)) }
-                        builder.build()
+                    // 🛡️ Lógica para 1 solo cliente: centrado directo con zoom fijo
+                    if (listaParaEncuadrar.size == 1) {
+                        val c = listaParaEncuadrar.first()
+                        estadoCamaraMapa.animate(
+                            CameraUpdateFactory.newLatLngZoom(LatLng(c.ubicacionLat, c.ubicacionLon), 15f), 
+                            1000
+                        )
+                    } else {
+                        // Lógica para múltiples clientes: encuadre dinámico
+                        val bounds = withContext(Dispatchers.Default) {
+                            val builder = LatLngBounds.Builder()
+                            listaParaEncuadrar.forEach { builder.include(LatLng(it.ubicacionLat, it.ubicacionLon)) }
+                            builder.build()
+                        }
+                        
+                        kotlinx.coroutines.delay(400)
+                        
+                        // 🔥 PADDING EQUILIBRADO:
+                        // Si es el mapa general usamos 180.
+                        // Si es sobre seleccionados usamos 300 para que se vea "lejano" sin romper el sistema.
+                        val paddingFinal = if (esSeleccion) 300 else 180
+                        
+                        estadoCamaraMapa.animate(CameraUpdateFactory.newLatLngBounds(bounds, paddingFinal), 1000)
                     }
-                    kotlinx.coroutines.delay(400)
-                    estadoCamaraMapa.animate(CameraUpdateFactory.newLatLngBounds(bounds, 180), 1000)
                 } catch (e: Exception) {
                     Log.e(TAG, "Error encuadre al abrir mapa", e)
                 }
@@ -197,15 +226,33 @@ fun PantallaGestionRutasContent(
                 title = { 
                     Column(verticalArrangement = Arrangement.Center) {
                         Text("Gestión Rutas", fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface, fontSize = 18.sp)
-                        if (hasSelection && uiState.selectedClientIds.isNotEmpty()) {
-                            Text(
-                                text = "${uiState.selectedClientIds.size} CLIENTES SELECCIONADOS",
-                                fontSize = 10.sp,
-                                color = DelisaRed,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.5.sp
-                            )
+                        
+                        // 🔥 INDICADOR DE SEMANA ACTUAL (Limpio y profesional)
+                        val infoHoy = remember {
+                            val cal = java.util.Calendar.getInstance()
+                            val dia = when(cal.get(java.util.Calendar.DAY_OF_WEEK)) {
+                                java.util.Calendar.MONDAY -> "Lunes"
+                                java.util.Calendar.TUESDAY -> "Martes"
+                                java.util.Calendar.WEDNESDAY -> "Miércoles"
+                                java.util.Calendar.THURSDAY -> "Jueves"
+                                java.util.Calendar.FRIDAY -> "Viernes"
+                                java.util.Calendar.SATURDAY -> "Sábado"
+                                java.util.Calendar.SUNDAY -> "Domingo"
+                                else -> ""
+                            }
+                            val fechaRef = java.util.Calendar.getInstance().apply { set(2025, 0, 6, 0, 0, 0); set(java.util.Calendar.MILLISECOND, 0) }.timeInMillis
+                            val semanas = ((System.currentTimeMillis() - fechaRef) / (1000L * 60 * 60 * 24 * 7)).toInt()
+                            val ciclo = if (semanas % 2 == 0) "A" else "B"
+                            "$dia - Semana $ciclo"
                         }
+
+                        Text(
+                            text = "GUÍA CALENDARIO: Semana $infoHoy", 
+                            fontSize = 11.sp,
+                            color = DelisaRed,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.5.sp
+                        )
                     }
                 },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = DelisaRed) } },
@@ -240,6 +287,16 @@ fun PantallaGestionRutasContent(
             )
         },
         floatingActionButton = {
+            val count = uiState.selectedClientIds.size
+            
+            // Animación de pulso cuando cambia el contador
+            val scale by animateFloatAsState(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.4f, stiffness = Spring.StiffnessLow),
+                label = "fabScale",
+                finishedListener = { }
+            )
+
             Button(
                 onClick = {
                     if (hasSelection) {
@@ -253,19 +310,37 @@ fun PantallaGestionRutasContent(
                     containerColor = if (hasSelection) DelisaRed else Color.Gray.copy(alpha = 0.6f),
                     contentColor = Color.White
                 ),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
-                    .height(48.dp)
-                    .padding(horizontal = 4.dp),
-                elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp)
+                    .height(56.dp)
+                    .padding(horizontal = 4.dp)
+                    .graphicsLayer { scaleX = scale; scaleY = scale },
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp)
             ) {
-                Text(
-                    text = if (uiState.esRutaExistente) "GUARDAR CAMBIOS" else "GUARDAR RUTA",
-                    fontWeight = FontWeight.Black,
-                    fontSize = 14.sp,
-                    letterSpacing = 0.5.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (count > 0) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.25f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "$count",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                                fontWeight = FontWeight.Black,
+                                fontSize = 18.sp,
+                                color = Color.White
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    
+                    Text(
+                        text = if (uiState.esRutaExistente) "ACTUALIZAR RUTA" else "GUARDAR RUTA",
+                        fontWeight = FontWeight.Black,
+                        fontSize = 14.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                }
             }
         },
         containerColor = MaterialTheme.colorScheme.background
@@ -290,6 +365,9 @@ fun PantallaGestionRutasContent(
                     VistaListaRutas(
                         clientes = uiState.clientesDisponibles,
                         selectedIds = uiState.selectedClientIds,
+                        selectedRutaBase = uiState.selectedRutaBase,
+                        selectedDay = uiState.selectedDay,
+                        selectedWeek = uiState.selectedWeek,
                         onToggle = { onToggleCliente(it) },
                         masterGlowAlpha = masterGlowAlpha,
                         modifier = Modifier
@@ -299,8 +377,21 @@ fun PantallaGestionRutasContent(
                     )
                 }
                 
-                if (uiState.isLoading) {
-                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(0.6f)), Alignment.Center) { CircularProgressIndicator(color = DelisaRed, strokeWidth = 3.dp) }
+                // 🔥 CARGA ANIMADA: Suave desvanecimiento para evitar parpadeos bruscos
+                AnimatedVisibility(
+                    visible = uiState.isLoading,
+                    enter = fadeIn(),
+                    exit = fadeOut(animationSpec = tween(600)),
+                    modifier = Modifier.zIndex(100f)
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.surface), 
+                        Alignment.Center
+                    ) { 
+                        CircularProgressIndicator(color = DelisaRed, strokeWidth = 3.dp) 
+                    }
                 }
             }
 
@@ -335,7 +426,8 @@ fun PantallaGestionRutasContent(
                                 DropdownMenuItem(
                                     text = { Text(id, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp) }, 
                                     onClick = { 
-                                        if (uiState.selectedClientIds.isNotEmpty() && uiState.selectedRutaBase != id) {
+                                        val otherParamsSet = uiState.selectedDay != null && uiState.selectedWeek != null
+                                        if (uiState.selectedClientIds.isNotEmpty() && otherParamsSet && uiState.selectedRutaBase != id) {
                                             showCopyDialog = "Ruta" to id
                                         } else {
                                             onRutaBaseSelect(id) 
@@ -373,7 +465,8 @@ fun PantallaGestionRutasContent(
                                 DropdownMenuItem(
                                     text = { Text(valor, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp) }, 
                                     onClick = { 
-                                        if (uiState.selectedClientIds.isNotEmpty() && uiState.selectedDay != clave) {
+                                        val otherParamsSet = uiState.selectedRutaBase != null && uiState.selectedWeek != null
+                                        if (uiState.selectedClientIds.isNotEmpty() && otherParamsSet && uiState.selectedDay != clave) {
                                             showCopyDialog = "Dia" to clave
                                         } else {
                                             onDaySelect(clave)
@@ -389,7 +482,7 @@ fun PantallaGestionRutasContent(
                     Box(Modifier.weight(0.9f)) {
                         MenuSelectorFlotante(
                             label = "Ciclo", 
-                            valor = if (uiState.selectedWeek != null) "S. ${uiState.selectedWeek}" else "Todos", 
+                            valor = if (uiState.selectedWeek != null) "Semana ${uiState.selectedWeek}" else "Elegir", 
                             activo = expandSemana, 
                             onClick = { expandSemana = true }
                         )
@@ -398,11 +491,12 @@ fun PantallaGestionRutasContent(
                             onDismissRequest = { expandSemana = false },
                             modifier = Modifier.background(MaterialTheme.colorScheme.surface).width(120.dp)
                         ) {
-                            listOf("Par", "Non").forEach { w ->
+                            listOf("A", "B").forEach { w ->
                                 DropdownMenuItem(
                                     text = { Text("Semana $w", fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp) }, 
                                     onClick = { 
-                                        if (uiState.selectedWeek != null && uiState.selectedWeek != w && uiState.selectedClientIds.isNotEmpty()) {
+                                        val otherParamsSet = uiState.selectedRutaBase != null && uiState.selectedDay != null
+                                        if (uiState.selectedClientIds.isNotEmpty() && otherParamsSet && uiState.selectedWeek != w) {
                                             showCopyDialog = "Semana" to w
                                         } else {
                                             onWeekSelect(w)
@@ -417,13 +511,23 @@ fun PantallaGestionRutasContent(
 
                 // 🔍 BARRA DE BÚSQUEDA
                 OutlinedTextField(
-                    value = textFieldValue, 
+                    value = textoBusqueda, 
                     onValueChange = {
-                        textFieldValue = it
-                        onSearchQueryChanged(it.text)
+                        textoBusqueda = it
+                        onSearchQueryChanged(it)
                     },
                     placeholder = { Text("Buscar negocio o dueño...") },
                     leadingIcon = { Icon(Icons.Default.Search, null, tint = DelisaRed) },
+                    trailingIcon = {
+                        if (textoBusqueda.isNotEmpty() || hasSelection || uiState.selectedClientIds.isNotEmpty()) {
+                            IconButton(onClick = { 
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onClearAll() 
+                            }) {
+                                Icon(Icons.Default.DeleteSweep, "Limpiar todo", tint = DelisaRed)
+                            }
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth().height(56.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -451,7 +555,7 @@ fun PantallaGestionRutasContent(
                         Text("Ruta: ", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
                         Text("${uiState.selectedRutaBase}", fontWeight = FontWeight.Black, color = DelisaRed)
                         Text("Día: ", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
-                        Text("${uiState.selectedDay} - Ciclo ${uiState.selectedWeek}", fontWeight = FontWeight.Black, color = DelisaRed)
+                        Text("${uiState.selectedDay} - Semana ${uiState.selectedWeek}", fontWeight = FontWeight.Black, color = DelisaRed)
                         Spacer(Modifier.height(12.dp))
                         Text("Total de clientes seleccionados: ", fontSize = 14.sp)
                         Text("${uiState.selectedClientIds.size}", fontWeight = FontWeight.Black, color = DelisaRed, fontSize = 18.sp)
@@ -540,7 +644,8 @@ fun PantallaGestionRutasContent(
                                     onClick = {
                                         onRutaBaseSelect(iti.rutaId)
                                         onDaySelect(iti.diaSemana)
-                                        onWeekSelect(iti.frecuencia)
+                                        val cicloFinal = if (iti.frecuencia == "Par") "A" else if (iti.frecuencia == "Non") "B" else iti.frecuencia
+                                        onWeekSelect(cicloFinal)
                                         showResumen = false
                                     }
                                 ) {
@@ -549,7 +654,8 @@ fun PantallaGestionRutasContent(
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
                                             Text(iti.rutaId, fontWeight = FontWeight.Bold)
-                                            Text("${iti.diaSemana} - Ciclo ${iti.frecuencia}", fontSize = 12.sp)
+                                            val cicloVisual = if (iti.frecuencia == "Par") "A" else if (iti.frecuencia == "Non") "B" else iti.frecuencia
+                                            Text("${iti.diaSemana} - Semana $cicloVisual", fontSize = 12.sp)
                                         }
                                         Badge(containerColor = DelisaRed) {
                                             Text("${iti.clientesOrdenados.size}", color = Color.White, modifier = Modifier.padding(4.dp))
@@ -593,20 +699,29 @@ fun MenuSelectorFlotante(label: String, valor: String, activo: Boolean, onClick:
 fun VistaListaRutas(
     clientes: List<ClienteEntity>, 
     selectedIds: Set<String>, 
+    selectedRutaBase: String? = null,
+    selectedDay: String? = null,
+    selectedWeek: String? = null,
     onToggle: (String) -> Unit, 
     masterGlowAlpha: Float,
     modifier: Modifier = Modifier
 ) {
-    // 🚀 Agrupamos los seleccionados arriba de la lista
+    // ID del itinerario que se está editando actualmente
+    val currentItiId = "${selectedRutaBase?.replace(" ", "")}_${selectedDay}_${selectedWeek}"
+
+    // 🚀 Agrupamos los seleccionados arriba de la lista y ordenamos alfabéticamente el resto (limpiando espacios)
     val clientesOrdenados = remember(clientes, selectedIds) {
-        clientes.sortedByDescending { selectedIds.contains(it.id) }
+        clientes.sortedWith(
+            compareByDescending<ClienteEntity> { selectedIds.contains(it.id) }
+                .thenBy { it.nombreNegocio.trim().lowercase() }
+        )
     }
 
     val listState = rememberLazyListState()
 
-    // ✨ AUTO-SCROLL AL PRINCIPIO CUANDO CAMBIE LA LISTA (Por filtros o selección)
-    LaunchedEffect(clientesOrdenados.size, selectedIds.size) {
-        if (clientesOrdenados.isNotEmpty()) {
+    // ✨ AUTO-SCROLL AL PRINCIPIO: Solo si hay búsqueda activa o cambio de ruta
+    LaunchedEffect(clientesOrdenados.size, selectedIds.size, selectedRutaBase) {
+        if (clientesOrdenados.isNotEmpty() && !clientes.isEmpty()) {
             listState.animateScrollToItem(0)
         }
     }
@@ -693,11 +808,53 @@ fun VistaListaRutas(
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(c.nombreNegocio, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
-                            Spacer(Modifier.height(2.dp))
                             Text(c.nombreDueno, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
-                            Spacer(Modifier.height(6.dp))
-                            Surface(shape = RoundedCornerShape(6.dp), color = if (sel) DelisaRed.copy(0.1f) else MaterialTheme.colorScheme.surfaceVariant) {
-                                Text(text = if (sel) "INCLUIDO EN RUTA" else "DISPONIBLE", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = if (sel) DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                            
+                            // 🔥 SECCIÓN DE ESTADO Y ASIGNACIONES (REDiseño Dual)
+                            Spacer(Modifier.height(4.dp))
+                            
+                            // 1. Siempre mostrar la Ruta Base
+                            Text(
+                                text = "Base: ${c.rutaId ?: "Sin ruta"}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
+                            )
+
+                            Spacer(Modifier.height(2.dp))
+
+                            if (sel) {
+                                Surface(shape = RoundedCornerShape(6.dp), color = DelisaRed.copy(0.1f), modifier = Modifier.padding(bottom = 4.dp)) {
+                                    Text(text = "INCLUIDO EN ESTA RUTA", fontSize = 9.sp, fontWeight = FontWeight.Black, color = DelisaRed, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                                }
+                            }
+
+                            val otrosItinerarios = c.itinerarios?.filter { it != currentItiId } ?: emptyList()
+                            
+                            if (otrosItinerarios.isNotEmpty()) {
+                                Column {
+                                    otrosItinerarios.forEach { id ->
+                                        val parts = id.split("_")
+                                        val desc = if (parts.size >= 2) "${parts[0].replace("Ruta", "R")}-${parts[1]}${if(parts.size>2) " "+parts[2] else ""}" else id
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp), 
+                                            color = WarningOrange.copy(alpha = 0.1f),
+                                            modifier = Modifier.padding(vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "Programado: $desc",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = WarningOrange,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (!sel) {
+                                Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                    Text(text = "DISPONIBLE", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                                }
                             }
                         }
                         IconButton(onClick = { onToggle(c.id) }, colors = IconButtonDefaults.iconButtonColors(containerColor = if (sel) DelisaRed else MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.size(36.dp)) {
@@ -887,6 +1044,6 @@ fun VistaMapaRutas(
 @Preview(showBackground = true, showSystemUi = true, name = "Gestión Rutas - Lista")
 @Composable
 fun GestionRutasPreview() {
-    val clientes = listOf(ClienteEntity("1", "Abarrotes Don Pepe", "Pepe", "", "", "", 19.47, -96.58, null, true, "", 0L, true))
+    val clientes = listOf(ClienteEntity("1", "Abarrotes Don Pepe", "Pepe", "", "", "", 19.47, -96.58, null, true, "medio", 0L, true, "", 0L, "Ruta 1", listOf("Ruta1_Lun_Par")))
     DeliveryTheme { PantallaGestionRutasContent(GestionRutasUiState(clientesDisponibles = clientes, selectedClientIds = setOf("1"), selectedDay = "Lun", selectedWeek = "Par"), {}, {}, {}, {}, {}, {}, {}, {}) }
 }

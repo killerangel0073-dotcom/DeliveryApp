@@ -19,9 +19,10 @@ import androidx.room.RoomDatabase
         OrdenTransferenciaEntity::class,
         OrdenTransferenciaDetalleEntity::class
     ],
-    version = 39,
+    version = 42,
     exportSchema = true // Habilitado para soportar migraciones automáticas
 )
+@androidx.room.TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun clienteDao(): ClienteDao

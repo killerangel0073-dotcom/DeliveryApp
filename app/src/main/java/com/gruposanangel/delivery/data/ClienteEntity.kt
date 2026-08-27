@@ -26,5 +26,6 @@ data class ClienteEntity(
     // 🔥 Nuevos campos
     val ownerUid: String = "",
     val lastModified: Long = System.currentTimeMillis(),
-    val rutaId: String? = null // ID de la ruta asignada
+    val rutaId: String? = null, // ID de la ruta asignada
+    val itinerarios: List<String>? = null // Lista de IDs de itinerarios asignados
 )

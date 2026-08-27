@@ -51,6 +51,9 @@ import com.gruposanangel.delivery.data.RepositoryCliente
 import com.gruposanangel.delivery.data.RepositoryRuta
 import com.gruposanangel.delivery.ui.theme.*
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun EditarClienteScreen(navController: NavController, clienteId: String, repository: RepositoryCliente?) {
@@ -227,6 +230,34 @@ fun EditarClienteContent(
                 }
             }
             Spacer(Modifier.height(24.dp))
+
+            // Información de registro (Solo lectura)
+            uiState.cliente?.let { cliente ->
+                val sdf = remember { SimpleDateFormat("dd 'de' MMMM 'de' yyyy, h:mm a", Locale.getDefault()) }
+                val fechaCreacion = sdf.format(Date(cliente.fechaDeCreacion))
+                val fechaModificacion = sdf.format(Date(cliente.lastModified))
+
+                Card(
+                    Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(24.dp)),
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Info, null, modifier = Modifier.size(18.dp), tint = DelisaRed)
+                            Spacer(Modifier.width(12.dp))
+                            Text("Creado el: $fechaCreacion", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.History, null, modifier = Modifier.size(18.dp), tint = DelisaRed)
+                            Spacer(Modifier.width(12.dp))
+                            Text("Última modificación: $fechaModificacion", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+            }
+
             if (isLoading) { CircularProgressIndicator(color = DelisaRed) }
             else { Button(onClick = { onGuardar(nombreNegocio.text, nombreDueno.text, telefono.text, correo.text, tipoExhibidor, rutaNombreSeleccionado) }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = DelisaRed)) { Text("GUARDAR CAMBIOS", fontWeight = FontWeight.ExtraBold) } }
         }

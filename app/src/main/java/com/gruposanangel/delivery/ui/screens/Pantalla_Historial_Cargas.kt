@@ -561,7 +561,7 @@ fun ItemHistorialCarga(
             )
             .clickable(
                 interactionSource = interactionSource, 
-                indication = androidx.compose.material.ripple.rememberRipple(bounded = true, color = statusColor.copy(alpha = 0.1f)), 
+                indication = ripple(color = statusColor.copy(alpha = 0.1f)), 
                 onClick = onClick
             ), 
         shape = RoundedCornerShape(24.dp), 

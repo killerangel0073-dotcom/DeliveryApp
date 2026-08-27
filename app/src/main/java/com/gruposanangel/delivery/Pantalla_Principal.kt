@@ -38,6 +38,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import coil.compose.AsyncImage
 import com.gruposanangel.delivery.R
 import com.gruposanangel.delivery.data.AppDatabase
@@ -84,6 +86,7 @@ fun Pantalla_Principal(
     val db = AppDatabase.getDatabase(context)
     val ventaRepository = VentaRepository(db.VentaDao(), db.productoDao())
     val repoUsuario = RepositoryUsuario(FirebaseDataSource(), usuarioDao = db.usuarioDao())
+    val repoRuta = RepositoryRuta(db.rutaDao(), db.clienteDao())
 
     // OFFLINE-FIRST: Observamos el usuario desde Room de forma reactiva
     val usuarioActual by repoUsuario.getUsuarioActual().collectAsState(initial = null)
@@ -144,6 +147,25 @@ fun Pantalla_Principal(
     // 🎯 ROL EFECTIVO: Si el Admin activa modo Ruta, tratamos toda la sesión como Vendedor
     val effectivelyAdmin = isAdmin && !adminModoVendedor
 
+    // 🔥 OBSERVACIÓN DE SINCRONIZACIÓN MAESTRA (Manual sin runtime-livedata)
+    var syncWorkInfo by remember { mutableStateOf<List<WorkInfo>?>(null) }
+    DisposableEffect(usuarioActual?.uid) {
+        val liveData = WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWorkLiveData("MasterSync_${usuarioActual?.uid}")
+        val observer = androidx.lifecycle.Observer<List<WorkInfo>> { syncWorkInfo = it }
+        liveData.observeForever(observer)
+        onDispose { liveData.removeObserver(observer) }
+    }
+
+    val masterSyncRunning = remember(syncWorkInfo) {
+        syncWorkInfo?.any { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED } == true
+    }
+
+    val masterSyncProgress = remember(syncWorkInfo) {
+        val running = syncWorkInfo?.firstOrNull { it.state == WorkInfo.State.RUNNING }
+        running?.progress?.getFloat("progress", 0f) ?: 0f
+    }
+
     // 🔥 SINCRONIZACIÓN MAESTRA (90 DÍAS) POR RUTA
     LaunchedEffect(usuarioActual?.uid, adminModoVendedor) {
         val uid = usuarioActual?.uid ?: return@LaunchedEffect
@@ -154,12 +176,12 @@ fun Pantalla_Principal(
             gastoRepository = com.gruposanangel.delivery.data.RepositoryGasto(dbRoom.gastoDao()),
             clienteRepository = com.gruposanangel.delivery.data.RepositoryCliente(dbRoom.clienteDao()),
             inventarioRepository = inventarioRepo,
+            usuarioRepository = repoUsuario,
             context = context
         )
         
-        // Ejecutar descarga masiva de 90 días en segundo plano
-        // Se dispara al iniciar o al cambiar entre modo Admin/Ruta
-        syncManager.ejecutarSincronizacionMaestra(uid, effectivelyAdmin)
+        // Delegar a WorkManager para que sea resiliente
+        syncManager.lanzarSincronizacionMaestraWorker(uid, effectivelyAdmin)
     }
 
     Scaffold(
@@ -212,6 +234,11 @@ fun Pantalla_Principal(
         Column(
             modifier = Modifier.fillMaxSize()
         ) {
+            // 🔄 INDICADOR DE SINCRONIZACIÓN MAESTRA (DISCRETO)
+            if (masterSyncRunning) {
+                SyncStatusBar(progress = masterSyncProgress)
+            }
+
             // Mostrar Header en Inicio (Admin/Vendedor) o en General (Almacén)
             val mostrarHeader = selectedScreen == Screen.Inicio || (esAlmacen && selectedScreen == Screen.AlmacenGeneral)
             
@@ -221,6 +248,7 @@ fun Pantalla_Principal(
                     nombre = usuarioActual?.nombre ?: (if(isPreview) "Admin Test" else "Cargando..."),
                     puesto = if (isAdmin && tieneRutaAsignada && adminModoVendedor) "VENDEDOR (MODO RUTA)" else puestoActual.ifEmpty { "Cargando..." },
                     photoUrl = usuarioActual?.photoUrl ?: "",
+                    localPhotoPath = usuarioActual?.localPhotoPath,
                     enRuta = usuarioActual?.ultimoAlmacenNombre != null,
                     onLogout = onLogout,
                     onProfileClick = { navController.navigate("perfil_usuario") }
@@ -274,14 +302,20 @@ fun Pantalla_Principal(
                     Screen.HistorialAlmacen -> {
                         PantallaHistorialCargas(navController = navController)
                     }
-                    Screen.Clientes -> repository?.let { PantallaClientes(navController, it, effectivelyAdmin) }
+                    Screen.Clientes -> repository?.let { 
+                        PantallaClientes(
+                            navController = navController, 
+                            repository = it, 
+                            ventaRepo = ventaRepository,
+                            repoRuta = repoRuta,
+                            isAdmin = effectivelyAdmin
+                        ) 
+                    }
                     Screen.Ruta -> PaginaVentaScreen(navController, ventaRepository, effectivelyAdmin)
                     Screen.Mapa -> {
                         if (repository != null) {
-                            val db = AppDatabase.getDatabase(context)
-                            val repoRuta = RepositoryRuta(db.rutaDao(), db.clienteDao())
                             val mapaVm: com.gruposanangel.delivery.ui.screens.MapaViewModel = viewModel(
-                                factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta)
+                                factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta, ventaRepository)
                             )
                             com.gruposanangel.delivery.ui.screens.MapaScreen(navController = navController, viewModel = mapaVm, isAdminOverride = effectivelyAdmin)
                         } else {
@@ -297,8 +331,44 @@ fun Pantalla_Principal(
 }
 
 @Composable
+fun SyncStatusBar(progress: Float) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().height(26.dp),
+        color = Color.Black.copy(alpha = 0.85f)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                Icons.Default.CloudDownload, 
+                null, 
+                tint = Color.White, 
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "BLINDANDO INFORMACIÓN OFFLINE...", 
+                color = Color.White, 
+                fontSize = 10.sp, 
+                fontWeight = FontWeight.Black,
+                letterSpacing = 0.5.sp
+            )
+            Spacer(Modifier.width(12.dp))
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0.1f, 1f) },
+                modifier = Modifier.width(60.dp).height(4.dp).clip(CircleShape),
+                color = com.gruposanangel.delivery.ui.theme.DelisaRed,
+                trackColor = Color.White.copy(alpha = 0.2f)
+            )
+        }
+    }
+}
+
+@Composable
 fun ModernProfileHeader(
-    nombre: String, puesto: String, photoUrl: String, enRuta: Boolean, onLogout: () -> Unit, onProfileClick: () -> Unit
+    nombre: String, puesto: String, photoUrl: String, localPhotoPath: String? = null, enRuta: Boolean, onLogout: () -> Unit, onProfileClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
@@ -316,11 +386,22 @@ fun ModernProfileHeader(
         Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { // 🔥 Padding interno reducido
             Box(contentAlignment = Alignment.BottomEnd, modifier = Modifier.graphicsLayer { scaleX = scale; scaleY = scale }.clip(CircleShape).clickable(interactionSource = interactionSource, indication = null, onClick = onProfileClick)) {
                 Surface(modifier = Modifier.size(52.dp).border(2.dp, com.gruposanangel.delivery.ui.theme.DelisaRed.copy(0.1f), CircleShape), shape = CircleShape, color = MaterialTheme.colorScheme.background) {
-                    if (photoUrl.isNotEmpty()) {
+                    val fotoSource = remember(localPhotoPath, photoUrl) {
+                        if (!localPhotoPath.isNullOrEmpty()) {
+                            val f = java.io.File(localPhotoPath)
+                            if (f.exists()) f else photoUrl
+                        } else {
+                            photoUrl
+                        }
+                    }
+
+                    if (photoUrl.isNotEmpty() || !localPhotoPath.isNullOrEmpty()) {
                         AsyncImage(
                             model = coil.request.ImageRequest.Builder(LocalContext.current)
-                                .data(photoUrl)
+                                .data(fotoSource)
                                 .crossfade(200)
+                                .placeholder(R.drawable.repartidor)
+                                .error(R.drawable.repartidor)
                                 .diskCachePolicy(coil.request.CachePolicy.ENABLED)
                                 .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
                                 .build(),

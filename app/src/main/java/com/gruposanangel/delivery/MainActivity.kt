@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var inventarioRepo: RepositoryInventario
     private lateinit var ventaRepository: VentaRepository
     private lateinit var repository: RepositoryCliente
+    private lateinit var syncManager: SyncManager
     private var syncJob: Job? = null
     private var locationServiceStarted = false
     private var statusListener: com.google.firebase.firestore.ListenerRegistration? = null
@@ -100,6 +101,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         inventarioRepo = RepositoryInventario(FirebaseDataSource(), db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())
         ventaRepository = VentaRepository(db.VentaDao(), db.productoDao())
 
+        syncManager = SyncManager(
+            ventaRepository = ventaRepository,
+            gastoRepository = RepositoryGasto(db.gastoDao()),
+            clienteRepository = repository,
+            inventarioRepository = inventarioRepo,
+            usuarioRepository = repositoryUsuario,
+            context = this
+        )
+
         WindowCompat.setDecorFitsSystemWindows(window, true)
         setContent {
             DeliveryTheme {
@@ -129,10 +139,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     val extras = i?.extras
                     val tipo = extras?.getString("tipo")
                     val ventaId = extras?.getString("ventaId")
-                    if (tipo != null || ventaId != null || (i?.action != null && i.action != Intent.ACTION_MAIN)) {
+                    val ordenId = extras?.getString("ordenId")
+                    val refId = extras?.getString("referenciaId")
+                    
+                    if (tipo != null || ventaId != null || ordenId != null || refId != null || (i?.action != null && i.action != Intent.ACTION_MAIN)) {
                         navAction = when {
                             tipo == "JORNADA" -> "OPEN_DASHBOARD_ADMIN"
                             tipo == "VENTA_NUEVA" || (!ventaId.isNullOrEmpty() && ventaId != "0") -> "OPEN_VENTA_DETALLE"
+                            tipo == "CARGA_NUEVA" && (ordenId != null || refId != null) -> "OPEN_DETALLE_CARGA"
+                            tipo == "ARQUEO" || tipo == "LIQUIDACION" -> "OPEN_DETALLE_ARQUEO"
+                            tipo == "CLIENTE_NUEVO" -> "OPEN_CLIENTE_DETALLE"
                             tipo == "CARGA_NUEVA" -> "OPEN_NOTIFICACIONES"
                             else -> i?.action
                         }
@@ -176,7 +192,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             .addSnapshotListener { snapshot, _ ->
                                 if (snapshot != null && snapshot.exists()) {
                                     lifecycleScope.launch(Dispatchers.IO) {
-                                        try { repositoryUsuario.syncUsuario(uid) } catch (_: Exception) {}
+                                        try { repositoryUsuario.syncUsuario(this@MainActivity, uid) } catch (_: Exception) {}
                                     }
 
                                     val activo = snapshot.getBoolean("activo") ?: true
@@ -271,15 +287,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     com.gruposanangel.delivery.utilidades.TimeManager.sincronizar(System.currentTimeMillis(), this@MainActivity)
                 } catch (e: Exception) { }
                 launch { FcmUtils.updateFcmToken(uid) }
-                repositoryUsuario.sincronizarVendedorLocal(uid)
+                repositoryUsuario.sincronizarVendedorLocal(this@MainActivity, uid)
                 val usuario = repositoryUsuario.obtenerUsuarioLocal(uid)
                 val puesto = usuario?.puestoTrabajo?.trim() ?: ""
                 val idParaSync = if (puesto == "Vendedor de Ruta" || puesto == "Suplente de Ruta") uid else ""
+                val effectivelyAdmin = puesto != "Vendedor de Ruta" && puesto != "Suplente de Ruta"
+
                 repository.escucharCambiosFirebase(this@MainActivity)
                 inventarioRepo.escucharCambiosFirebase(uid)
-                launch { repository.descargarClientesFirebase(this@MainActivity) }
-                launch { inventarioRepo.descargarProductosFirebase(uid) }
-                launch { ventaRepository.descargarVentasDia(idParaSync) }
+                
+                // 🔥 DELEGACIÓN A WORKMANAGER (Blindaje Pesado)
+                syncManager.lanzarSincronizacionMaestraWorker(uid, effectivelyAdmin)
+
+                // Mantener escuchas de tiempo real activas
+                launch { 
+                    ventaRepository.escucharVentasFirebase(idParaSync) 
+                }
             } catch (e: Exception) { Log.e("SYNC", "Error: ${e.message}") }
         }
     }
@@ -384,7 +407,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         sensorManager.unregisterListener(this)
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent) }
-    override fun onDestroy() { super.onDestroy(); repository.stopEscuchaFirebase(); inventarioRepo.stopEscuchaFirebase(); syncJob?.cancel(); statusListener?.remove() }
+    override fun onDestroy() { 
+        super.onDestroy()
+        repository.stopEscuchaFirebase()
+        inventarioRepo.stopEscuchaFirebase()
+        ventaRepository.stopEscuchaFirebase() // 🚀 Detener escucha de ventas
+        syncJob?.cancel()
+        statusListener?.remove() 
+    }
 
     fun cerrarSesion(context: Context) {
         val auth = FirebaseAuth.getInstance(); val uid = auth.currentUser?.uid; val prefs = context.getSharedPreferences("fcm_prefs", Context.MODE_PRIVATE); val db = AppDatabase.getDatabase(context)

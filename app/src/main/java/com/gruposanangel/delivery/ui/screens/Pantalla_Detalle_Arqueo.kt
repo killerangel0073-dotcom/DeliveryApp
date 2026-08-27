@@ -53,12 +53,16 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PantallaDetalleArqueo(
-    navController: NavController
+    navController: NavController,
+    cargaId: String? = null
 ) {
     val context = LocalContext.current
     val formatoMoneda = NumberFormat.getCurrencyInstance(Locale("es", "MX"))
     val formatoFechaCompleta = remember { SimpleDateFormat("EEEE, dd 'de' MMMM 'de' yyyy", Locale("es", "MX")) }
-    val cargaBase = remember { navController.previousBackStackEntry?.savedStateHandle?.get<Plantila_carga>("carga") }
+    val cargaBase = remember { 
+        navController.previousBackStackEntry?.savedStateHandle?.get<Plantila_carga>("carga")
+        ?: if (cargaId != null) Plantila_carga(id = cargaId, nombreCarga = "Detalle de Auditoría") else null
+    }
 
     if (cargaBase == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -27,5 +27,8 @@ interface   UsuarioDao {
     @Query("SELECT * FROM usuarios WHERE uid = :uid")
     fun obtenerPorIdFlow(uid: String): Flow<UsuarioEntity?>
 
+    @Query("SELECT * FROM usuarios WHERE status = 'ACTIVO' ORDER BY nombre ASC")
+    fun obtenerTodosVendedoresFlow(): Flow<List<UsuarioEntity>>
+
 }
 

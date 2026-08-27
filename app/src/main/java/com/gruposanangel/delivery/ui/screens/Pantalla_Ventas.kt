@@ -433,7 +433,8 @@ fun PantallaVentasContent(
                             PerfilVentaSelector(
                                 perfiles = uiState.perfilesDisponibles,
                                 seleccionado = uiState.perfilSeleccionado,
-                                onSeleccionar = onSeleccionarPerfil
+                                onSeleccionar = onSeleccionarPerfil,
+                                siempreMostrar = true // 🔥 Forzar visibilidad
                             )
                         }
                         

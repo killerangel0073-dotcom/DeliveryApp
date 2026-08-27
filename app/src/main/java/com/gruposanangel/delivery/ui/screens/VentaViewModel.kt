@@ -747,8 +747,14 @@ class VentaViewModel(
 
                 val vId = ventaRepository.guardarVentaLocal(
                     clienteId, clienteNombre, clienteFotoUrl, prods, 0.0, metodoPago,
-                    uid, nom, almId, rutaId, rutaNombre, 0.0, 0.0,
-                    !_uiState.value.estaEnRango, fotoEvidenciaUrl, motivoVisita
+                    uid, nom, almId, 
+                    // 🔥 ATRIBUCIÓN REAL: Usamos la ruta operativa del vendedor (ej: R1C) 
+                    rutaId = u?.ultimaRutaId ?: rutaId, 
+                    rutaNombre = u?.ultimaRutaNombre ?: rutaNombre, 
+                    latitud = 0.0, longitud = 0.0,
+                    fueraDeRango = !_uiState.value.estaEnRango, 
+                    fotoEvidencia = fotoEvidenciaUrl, 
+                    motivoVisita = motivoVisita
                 )
                 withContext(Dispatchers.Main) {
                     _uiState.update { it.copy(estaProcesando = false) }

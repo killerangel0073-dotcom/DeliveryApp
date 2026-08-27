@@ -1,6 +1,7 @@
 const { onDocumentUpdated } = require('firebase-functions/v2/firestore');
 const admin = require('firebase-admin');
 const { ejecutarTransferenciaConDetalle } = require('./ejecutarTransferenciaConDetalle');
+const { enviarNotificacionADirectivos } = require('./utils/notificacionesDirectivos');
 
 const onOrdenTransferenciaAceptadaConDetalle = onDocumentUpdated(
   'ordenesTransferencia/{ordenId}',
@@ -23,6 +24,13 @@ const onOrdenTransferenciaAceptadaConDetalle = onDocumentUpdated(
         );
         console.log(`✅ Orden ${ordenId} procesada`);
 
+        // 🔥 NOTIFICACIÓN A DIRECTIVOS
+        const { origen, destino } = afterData;
+        await enviarNotificacionADirectivos(
+          "✅ CARGA ACEPTADA",
+          `${destino} ha recibido la mercancía desde ${origen}.`,
+          { ordenId: ordenId, tipo: "CARGA_NUEVA" }
+        );
 
       }
 

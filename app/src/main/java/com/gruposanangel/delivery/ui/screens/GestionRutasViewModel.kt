@@ -1,5 +1,6 @@
 package com.gruposanangel.delivery.ui.screens
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -12,7 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class GestionRutasUiState(
-    val isLoading: Boolean = false,
+    val isLoading: Boolean = true, // 🔥 Empezar en true para evitar parpadeo inicial
     val rutas: List<RutaEntity> = emptyList(),
     val clientesDisponibles: List<ClienteEntity> = emptyList(),
     val selectedRutaBase: String? = null,
@@ -22,6 +23,7 @@ data class GestionRutasUiState(
     val itinerariosResumen: List<Itinerario> = emptyList(),
     val esRutaExistente: Boolean = false,
     val searchQuery: String = "",
+    val searchResetTrigger: Long = 0, // 🔥 Gatillo para limpiar el buscador local en la UI
     val error: String? = null,
     val successMessage: String? = null
 )
@@ -41,27 +43,43 @@ class GestionRutasViewModel(
     }
 
     private fun cargarDatos() {
-        _uiState.update { it.copy(isLoading = true) }
+        // No llamamos a update { it.copy(isLoading = true) } aquí porque ya nace en true
         
-        // 🚀 Lanzamos la sincronización en paralelo sin bloquear el flujo local
+        // 🚀 Sincronización en paralelo
         viewModelScope.launch {
-            repositoryRuta.descargarRutasDesdeFirebase()
+            try {
+                repositoryRuta.descargarRutasDesdeFirebase()
+            } catch (e: Exception) {
+                Log.e("GestionRutasVM", "Error sync rutas", e)
+            }
         }
 
         viewModelScope.launch {
+            // Creamos flujos independientes para evitar disparos accidentales
+            val rutasFlow = repositoryRuta.obtenerRutasLocal().distinctUntilChanged()
+            val clientesFlow = repositoryCliente.obtenerClientesLocal().distinctUntilChanged()
+            val rutaSeleccionadaFlow = _uiState.map { it.selectedRutaBase }.distinctUntilChanged()
+
             combine(
-                repositoryRuta.obtenerRutasLocal(),
-                repositoryCliente.obtenerClientesLocal(),
-                _searchQuery
-            ) { rutas, clientes, query ->
-                // 🚀 Procesamiento en hilo de computación (Default) para no trabar la UI
+                rutasFlow,
+                clientesFlow,
+                _searchQuery,
+                rutaSeleccionadaFlow
+            ) { rutas, clientes, query, selectedRuta ->
                 withContext(Dispatchers.Default) {
-                    val filtrados = if (query.isBlank()) {
+                    val filtradosPorRuta = if (selectedRuta == null) {
                         clientes
                     } else {
-                        clientes.filter { 
-                            it.nombreNegocio.contains(query, ignoreCase = true) || 
-                            it.nombreDueno.contains(query, ignoreCase = true) 
+                        clientes.filter { it.rutaId == selectedRuta }
+                    }
+
+                    val filtrados = if (query.isBlank()) {
+                        filtradosPorRuta
+                    } else {
+                        val q = query.trim().lowercase()
+                        filtradosPorRuta.filter { 
+                            it.nombreNegocio.trim().lowercase().contains(q) || 
+                            it.nombreDueno.trim().lowercase().contains(q) 
                         }
                     }
                     
@@ -72,7 +90,7 @@ class GestionRutasViewModel(
                     rutas = rutas,
                     clientesDisponibles = filtrados,
                     searchQuery = query,
-                    isLoading = false
+                    isLoading = false // ✅ Finaliza la carga inicial
                 ) }
             }
         }
@@ -90,18 +108,30 @@ class GestionRutasViewModel(
     }
 
     fun setRutaBase(ruta: String) {
-        _uiState.update { it.copy(selectedRutaBase = ruta) }
-        actualizarClientesEnRuta()
+        _uiState.update { state ->
+            val nuevaSeleccion = state.selectedClientIds.filter { id ->
+                state.clientesDisponibles.find { it.id == id }?.rutaId == ruta
+            }.toSet()
+
+            state.copy(
+                selectedRutaBase = ruta,
+                selectedClientIds = nuevaSeleccion
+            ) 
+        }
+        val s = _uiState.value
+        actualizarClientesEnRuta(ruta, s.selectedDay, s.selectedWeek)
     }
 
     fun setDay(day: String) {
         _uiState.update { it.copy(selectedDay = day) }
-        actualizarClientesEnRuta()
+        val s = _uiState.value
+        actualizarClientesEnRuta(s.selectedRutaBase, day, s.selectedWeek)
     }
 
     fun setWeek(week: String) {
         _uiState.update { it.copy(selectedWeek = week) }
-        actualizarClientesEnRuta()
+        val s = _uiState.value
+        actualizarClientesEnRuta(s.selectedRutaBase, s.selectedDay, week)
     }
 
     /**
@@ -110,22 +140,34 @@ class GestionRutasViewModel(
      */
     fun mantenerClientesCambiarParametros(nuevaRuta: String?, nuevoDia: String?, nuevaSemana: String?) {
         _uiState.update { state ->
+            val finalRuta = nuevaRuta ?: state.selectedRutaBase
+            
+            // Si la ruta base cambia, filtramos la selección para conservar solo los que pertenecen a la nueva ruta.
+            // Si la ruta es la misma (solo cambia día/semana), conservamos toda la selección.
+            val nuevaSeleccion = if (nuevaRuta != null && nuevaRuta != state.selectedRutaBase) {
+                state.selectedClientIds.filter { id ->
+                    // Buscamos en la lista global de clientes disponibles (antes del filtro de UI si es posible)
+                    // Para mayor seguridad, usamos la lista que ya tenemos en el estado.
+                    state.clientesDisponibles.find { it.id == id }?.rutaId == nuevaRuta
+                }.toSet()
+            } else {
+                state.selectedClientIds
+            }
+
             state.copy(
-                selectedRutaBase = nuevaRuta ?: state.selectedRutaBase,
+                selectedRutaBase = finalRuta,
                 selectedDay = nuevoDia ?: state.selectedDay,
                 selectedWeek = nuevaSemana ?: state.selectedWeek,
-                esRutaExistente = false // Al cambiar parámetros para copiar, se asume que es una configuración nueva en ese destino
+                selectedClientIds = nuevaSeleccion,
+                esRutaExistente = false
             )
         }
     }
 
-    private fun actualizarClientesEnRuta() {
-        val state = _uiState.value
-        val rb = state.selectedRutaBase ?: return
-        val sd = state.selectedDay ?: return
-        val sw = state.selectedWeek ?: return
+    private fun actualizarClientesEnRuta(rb: String?, sd: String?, sw: String?) {
+        if (rb == null || sd == null || sw == null) return
         
-        // Generamos el ID compuesto: Ruta1_Lun_Par
+        // Generamos el ID compuesto: Ruta1_Lun_A (Ahora usando A/B directamente)
         val itinerarioId = "${rb.replace(" ", "")}_${sd}_${sw}"
         
         viewModelScope.launch {
@@ -162,9 +204,9 @@ class GestionRutasViewModel(
 
         val rb = state.selectedRutaBase
         val sd = state.selectedDay
-        val sw = state.selectedWeek
+        val sw = state.selectedWeek // sw ya será "A" o "B" desde el nuevo selector
         
-        // ID Compuesto: Ruta1_Lun_Par
+        // ID Compuesto: Ruta1_Lun_A
         val itinerarioId = "${rb.replace(" ", "")}_${sd}_${sw}"
         
         _uiState.update { it.copy(isLoading = true) }
@@ -191,7 +233,7 @@ class GestionRutasViewModel(
                 
                 _uiState.update { it.copy(
                     isLoading = false, 
-                    successMessage = "Itinerario guardado: $rb ($sd $sw)"
+                    successMessage = "Itinerario guardado: $rb ($sd Semana $sw)"
                 ) }
             } catch (e: Exception) {
                 _uiState.update { it.copy(
@@ -199,6 +241,21 @@ class GestionRutasViewModel(
                     error = "Error al guardar: ${e.message}"
                 ) }
             }
+        }
+    }
+
+    fun resetFiltros() {
+        _searchQuery.value = ""
+        _uiState.update { state ->
+            state.copy(
+                selectedRutaBase = null,
+                selectedDay = null,
+                selectedWeek = null,
+                selectedClientIds = emptySet(),
+                esRutaExistente = false,
+                searchQuery = "",
+                searchResetTrigger = state.searchResetTrigger + 1
+            )
         }
     }
 

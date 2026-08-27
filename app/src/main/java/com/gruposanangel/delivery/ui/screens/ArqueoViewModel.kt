@@ -370,25 +370,30 @@ class ArqueoViewModel(
                     val teorico = p.stockTeorico
                     val diferencial = fisico - teorico
 
-                    if (diferencial != 0) {
-                        val tipoAjuste = if (diferencial > 0) "AJUSTE_ARQUEO_SOBRANTE" else "AJUSTE_ARQUEO_FALTANTE"
-                        val movId = java.util.UUID.randomUUID().toString()
-                        
-                        val dataMov = mapOf(
-                            "productoId" to p.id,
-                            "nombreProducto" to p.nombre,
-                            "cantidad" to Math.abs(diferencial),
-                            "cantidadFisica" to fisico,
-                            "cantidadTeorica" to teorico,
-                            "tipo" to tipoAjuste,
-                            "vendedorId" to vendedorId,
-                            "almacenNombre" to almacen,
-                            "timestamp" to ts,
-                            "referenciaId" to arqueoId,
-                            "metodoAuditoria" to "ARQUEO_SUPERVISOR"
-                        )
-                        batch.set(db.collection("ajustes_inventario").document(movId), dataMov)
+                    // 🔥 CAMBIO QUIRÚRGICO: Siempre enviamos el ajuste para que la Cloud Function bloquee el stock absoluto
+                    // Aunque el diferencial sea 0, enviamos AJUSTE_ARQUEO_OK para que el servidor use 'cantidadFisica'.
+                    val tipoAjuste = when {
+                        diferencial > 0 -> "AJUSTE_ARQUEO_SOBRANTE"
+                        diferencial < 0 -> "AJUSTE_ARQUEO_FALTANTE"
+                        else -> "AJUSTE_ARQUEO_OK"
                     }
+                    
+                    val movId = java.util.UUID.randomUUID().toString()
+                    
+                    val dataMov = mapOf(
+                        "productoId" to p.id,
+                        "nombreProducto" to p.nombre,
+                        "cantidad" to Math.abs(diferencial),
+                        "cantidadFisica" to fisico, // 🛡️ Verdad absoluta enviada al servidor
+                        "cantidadTeorica" to teorico,
+                        "tipo" to tipoAjuste,
+                        "vendedorId" to vendedorId,
+                        "almacenNombre" to almacen,
+                        "timestamp" to ts,
+                        "referenciaId" to arqueoId,
+                        "metodoAuditoria" to "ARQUEO_SUPERVISOR"
+                    )
+                    batch.set(db.collection("ajustes_inventario").document(movId), dataMov)
                     
                     // Actualizar Room localmente para reflejar el cambio inmediato en la UI del supervisor
                     productoDao.updateCantidadDisponible("${p.id}_$almacen", fisico)

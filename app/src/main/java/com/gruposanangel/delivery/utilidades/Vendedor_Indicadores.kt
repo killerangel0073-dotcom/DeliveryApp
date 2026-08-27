@@ -71,24 +71,23 @@ fun VendorSpeedIndicator2(
                     style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
                 )
             }
-            Icon(
-                imageVector = Icons.Default.DirectionsCar,
-                contentDescription = null,
-                tint = colorAnimado,
-                modifier = Modifier.size(32.dp)
-            )
+            
+            // 🔥 VELOCIDAD DENTRO DEL VELOCÍMETRO
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = velocidadAnimada.toInt().toString(),
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 24.sp),
+                    color = colorAnimado,
+                    fontWeight = FontWeight.Black
+                )
+                Text(
+                    text = "km/h",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = colorAnimado.copy(alpha = 0.7f),
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
-        Text(
-            text = velocidadAnimada.toInt().toString(),
-            style = MaterialTheme.typography.titleLarge,
-            color = colorAnimado,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            text = "km/h",
-            style = MaterialTheme.typography.labelSmall,
-            color = colorAnimado.copy(alpha = 0.8f)
-        )
     }
 }
 

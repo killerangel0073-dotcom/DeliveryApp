@@ -8,6 +8,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.util.Log
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -21,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Assignment
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.ripple.rememberRipple
 import androidx.compose.material3.*
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
@@ -53,7 +56,9 @@ import com.gruposanangel.delivery.utilidades.VendorBatteryIndicator
 import com.gruposanangel.delivery.utilidades.VendorGpsIndicator
 import com.gruposanangel.delivery.utilidades.VendorSpeedIndicator2
 import kotlinx.coroutines.launch
+import java.text.NumberFormat
 import java.util.Date
+import java.util.Locale
 
 @SuppressLint("MissingPermission")
 @Composable
@@ -77,6 +82,7 @@ fun MapaScreen(
     val paddingBotones = if (esPantallaPequena) 8.dp else 16.dp
 
     val isDark = ThemeConfig.isActuallyDark
+    val fmtMoneda = remember { NumberFormat.getCurrencyInstance(java.util.Locale.forLanguageTag("es-MX")) }
 
     // 🔥 SINCRONIZACIÓN EN TIEMPO REAL Y AUTO-TEMA DE MAPA
     LaunchedEffect(isAdminOverride) {
@@ -120,6 +126,7 @@ fun MapaScreen(
     val iconBajoSel = remember(mapIsReady) { if (mapIsReady) bitmapDescriptorFromVectorLocallyResized(context, R.drawable.marcadorrojo, 130, 208) else null }
     val iconHojaRuta = remember(mapIsReady) { if (mapIsReady) bitmapDescriptorFromVectorLocallyResized(context, R.drawable.marcadornaranja, 130, 208) else null }
     val iconNegroSel = remember(mapIsReady) { if (mapIsReady) bitmapDescriptorFromVectorLocallyResized(context, R.drawable.marcadornegro, 130, 208) else null }
+    // val iconVisitado = remember(mapIsReady) { if (mapIsReady) bitmapDescriptorFromVectorLocallyResized(context, R.drawable.marcadornegro, 100, 160) else null }
 
     // 📏 CÁLCULO DE ELEVACIÓN DINÁMICA
     val hayRuta = uiState.modoHojaRuta && uiState.itinerarioActivo != null
@@ -136,24 +143,43 @@ fun MapaScreen(
         label = "fabPadding"
     )
 
-    // ✅ ESCUCHA DE EVENTOS DE CÁMARA
+    // ✅ ESCUCHA DE EVENTOS DE CÁMARA (Efecto Fly-In para rutas)
     LaunchedEffect(Unit) {
         viewModel.cameraEvents.collect { event ->
-            if (event is CameraEvent.CenterOnClients) {
-                val listaAEncuadrar = if (uiState.modoHojaRuta) uiState.clientesRuta else uiState.clientes
-                if (listaAEncuadrar.isNotEmpty()) {
-                    try {
-                        val builder = LatLngBounds.Builder()
-                        listaAEncuadrar.forEach { builder.include(LatLng(it.ubicacionLat, it.ubicacionLng)) }
-                        viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLngBounds(builder.build(), 200), 1200)
-                    } catch (e: Exception) { }
+            val currentUiState = viewModel.uiState.value
+            
+            val (listaAEncuadrar, paddingFinal) = when (event) {
+                CameraEvent.CenterOnAll -> {
+                    currentUiState.clientes to 250
+                }
+                CameraEvent.CenterOnItinerary -> {
+                    currentUiState.clientesRuta to 350
+                }
+            }
+
+            if (listaAEncuadrar.isNotEmpty()) {
+                try {
+                    val builder = LatLngBounds.Builder()
+                    listaAEncuadrar.forEach { builder.include(LatLng(it.ubicacionLat, it.ubicacionLng)) }
+                    val bounds = builder.build()
+                    
+                    viewModel.cameraPositionState.animate(
+                        update = CameraUpdateFactory.newLatLngBounds(bounds, paddingFinal),
+                        durationMs = 1800
+                    )
+                } catch (e: Exception) {
+                    Log.e("MapaScreen", "Error al centrar cámara", e)
                 }
             }
         }
     }
 
-    // ✅ CENTRADO INICIAL GPS
+    // ✅ CENTRADO INICIAL GPS (Suave) - Solo si no hay una ruta cargándose
     LaunchedEffect(Unit) {
+        val ui = viewModel.uiState.value
+        // Si ya tenemos una ruta o estamos cargando algo, dejamos que la lógica de eventos maneje la cámara
+        if (ui.modoHojaRuta || ui.isLoading) return@LaunchedEffect
+
         if (viewModel.cameraPositionState.isMoving.not() && viewModel.cameraPositionState.position.target.latitude == 19.4768) {
             val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
             if (hasPermission) {
@@ -162,11 +188,37 @@ fun MapaScreen(
                     location?.let {
                         val pos = LatLng(it.latitude, it.longitude)
                         scope.launch {
-                            viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(pos, 15f))
+                            viewModel.cameraPositionState.animate(
+                                update = CameraUpdateFactory.newCameraPosition(
+                                    CameraPosition.Builder()
+                                        .target(pos)
+                                        .zoom(15.5f)
+                                        .tilt(0f) // Vista plana por defecto
+                                        .build()
+                                ),
+                                durationMs = 1500
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+
+    // 🔥 REGRESAR A VISTA PLANA CUANDO SE DEJA DE SEGUIR LA RUTA
+    LaunchedEffect(uiState.seguirVendedor) {
+        if (uiState.seguirVendedor == null) {
+            viewModel.cameraPositionState.animate(
+                update = CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(viewModel.cameraPositionState.position.target)
+                        .zoom(viewModel.cameraPositionState.position.zoom)
+                        .tilt(0f)
+                        .bearing(0f)
+                        .build()
+                ),
+                durationMs = 1000
+            )
         }
     }
 
@@ -203,12 +255,49 @@ fun MapaScreen(
 
                 markerState.position = LatLng(state.animLat.value.toDouble(), state.animLng.value.toDouble())
 
+                // 🔥 LÓGICA DE CENTRADO DINÁMICO (Efecto Tesla/Cinemático)
                 LaunchedEffect(vendedor.lat, vendedor.lng, uiState.seguirVendedor) {
                     if (uiState.seguirVendedor == vendedor.ruta && vendedor.lat != 0.0) {
                         val targetPos = LatLng(vendedor.lat, vendedor.lng)
-                        val distResults = FloatArray(1)
-                        android.location.Location.distanceBetween(viewModel.cameraPositionState.position.target.latitude, viewModel.cameraPositionState.position.target.longitude, targetPos.latitude, targetPos.longitude, distResults)
-                        if (distResults[0] > 5f) viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLng(targetPos), 1000)
+                        val currentTilt = viewModel.cameraPositionState.position.tilt
+                        
+                        // Si es el primer movimiento (está en Xalapa), hacemos un zoom cinemático
+                        if (viewModel.cameraPositionState.position.target.latitude == 19.4768) {
+                            viewModel.cameraPositionState.animate(
+                                update = CameraUpdateFactory.newCameraPosition(
+                                    CameraPosition.Builder()
+                                        .target(targetPos)
+                                        .zoom(17.5f)
+                                        .tilt(45f) // Inclinación tipo navegación premium
+                                        .bearing(state.animRotation.value)
+                                        .build()
+                                ),
+                                durationMs = 2000 
+                            )
+                        } else {
+                            // Si ya estamos siguiendo, movimiento fluido y responsivo
+                            val distResults = FloatArray(1)
+                            android.location.Location.distanceBetween(
+                                viewModel.cameraPositionState.position.target.latitude,
+                                viewModel.cameraPositionState.position.target.longitude,
+                                targetPos.latitude, targetPos.longitude, distResults
+                            )
+                            
+                            // 🔥 CORRECCIÓN: Animamos si hubo movimiento O si el ángulo no es 45 (activación repetida)
+                            if (distResults[0] > 2f || currentTilt != 45f) {
+                                viewModel.cameraPositionState.animate(
+                                    update = CameraUpdateFactory.newCameraPosition(
+                                        CameraPosition.Builder()
+                                            .target(targetPos)
+                                            .zoom(viewModel.cameraPositionState.position.zoom.coerceIn(15f, 18f))
+                                            .tilt(45f)
+                                            .bearing(state.animRotation.value)
+                                            .build()
+                                    ),
+                                    durationMs = if (currentTilt != 45f) 1500 else 1000 // Más suave si cambia el ángulo
+                                )
+                            }
+                        }
                         markerState.showInfoWindow()
                     }
                 }
@@ -217,30 +306,77 @@ fun MapaScreen(
                     val animSpec = tween<Float>(800)
                     launch { state.animLat.animateTo(vendedor.lat.toFloat(), animSpec) }
                     launch { state.animLng.animateTo(vendedor.lng.toFloat(), animSpec) }
-                    state.animRotation.animateTo(calcularAngulo(state.animLat.value.toDouble(), state.animLng.value.toDouble(), vendedor.lat, vendedor.lng), tween(500))
+                    
+                    // 🔥 Giro Inteligente: Si el GPS da bearing real lo usamos, sino calculamos entre puntos
+                    val targetRot = if (vendedor.bearing != 0f) {
+                        vendedor.bearing
+                    } else {
+                        calcularAngulo(state.animLat.value.toDouble(), state.animLng.value.toDouble(), vendedor.lat, vendedor.lng)
+                    }
+                    state.animRotation.animateTo(targetRot, tween(500))
                 }
 
                 val haloColor = lerp(MaterialTheme.colorScheme.onSurfaceVariant.copy(0.35f), DelisaRed.copy(0.35f), state.animHaloColorFactor.value)
                 Circle(center = markerState.position, radius = (state.animRadius.value * 5f).coerceIn(30f, 180f).toDouble(), strokeColor = haloColor, strokeWidth = 2f, fillColor = haloColor.copy(0.2f))
-                Marker(state = markerState, title = vendedor.ruta, icon = vendedorIcon, onClick = { viewModel.selectVendedor(vendedor.ruta); scope.launch { viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(markerState.position, 18f)) }; true })
+                
+                Marker(
+                    state = markerState, 
+                    title = vendedor.ruta, 
+                    icon = vendedorIcon,
+                    flat = false,
+                    anchor = androidx.compose.ui.geometry.Offset(0.5f, 1.0f),
+                    rotation = 0f,
+                    onClick = { 
+                        viewModel.selectVendedor(vendedor.ruta)
+                        scope.launch { viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(markerState.position, 18f)) }
+                        true 
+                    }
+                )
             }
 
-            // 🛡️ DIBUJAR CLIENTES - LÓGICA ULTRA-ESTABLE
             val idsRuta = remember(uiState.modoHojaRuta, uiState.clientesRuta) { 
                 if (uiState.modoHojaRuta) uiState.clientesRuta.map { it.id }.toSet() else emptySet() 
             }
             val combinada = (uiState.clientes + uiState.clientesRuta).distinctBy { it.id }
 
             combinada.forEach { cliente ->
+                // 🛡️ LÓGICA DE FILTRADO INTELIGENTE
                 val esRuta = idsRuta.contains(cliente.id)
-                val esCobertura = uiState.markersVisible && uiState.clientes.any { it.id == cliente.id }
-                val visible = esRuta || esCobertura
+                val montoVenta = uiState.clientesVisitadosHoy[cliente.id]
+                
+                // Determinamos si el usuario es administrativo
+                val esAdminEfectivo = uiState.puestoTrabajo?.trim()?.uppercase()?.let { 
+                    it == "CEO" || it.contains("GERENTE") || it.contains("SUPERVISOR") || it.contains("ADMIN")
+                } ?: false
+
+                // 🎯 El estado "Visitado" (Negro) se muestra si:
+                // 1. El itinerario está abierto (Ruta específica).
+                // 2. O si es Admin y tiene encendido el visor general (Supervisión global de ventas).
+                val yaVisitadoEnMapa = montoVenta != null && (uiState.modoHojaRuta || (esAdminEfectivo && uiState.markersVisible))
+                
+                // Determinamos si el itinerario cargado es el que corresponde a HOY
+                val itinerarioActivo = uiState.itinerarioActivo
+                val esItinerarioHoy = itinerarioActivo != null && 
+                    itinerarioActivo.diaSemana == uiState.diaHoy && 
+                    itinerarioActivo.frecuencia == uiState.cicloHoy
+
+                // 🚀 VISIBILIDAD HÍBRIDA MEJORADA:
+                // Se ve si: Está en el itinerario O se debe mostrar como visitado O el botón "CLIENTES" está ON.
+                val esCoberturaGeneral = uiState.markersVisible && uiState.clientes.any { it.id == cliente.id }
+                val visible = esRuta || yaVisitadoEnMapa || esCoberturaGeneral
                 
                 val isSelected = uiState.selectedCliente?.id == cliente.id
-                val markerIcon = remember(cliente.valor, isSelected, esRuta, mapIsReady) {
+
+                val markerIcon = remember(cliente.valor, isSelected, esRuta, yaVisitadoEnMapa, montoVenta, mapIsReady) {
                     if (!mapIsReady) return@remember null
-                    if (esRuta) { if (isSelected) iconNegroSel else iconHojaRuta }
-                    else {
+                    
+                    if (yaVisitadoEnMapa) {
+                        // 🚀 MARCADOR NEGRO DINÁMICO (Visto por Vendedor en su ruta o Admin en todo el mapa)
+                        createVisitedMarkerBitmap(context, cliente.nombreNegocio, fmtMoneda.format(montoVenta ?: 0.0), isSelected)
+                    } else if (esRuta) { 
+                        if (isSelected) iconNegroSel else iconHojaRuta 
+                    } else {
+                        // 🌈 COLORES DE VALOR (Para cobertura general o clientes fuera de la ruta consultada)
                         when (cliente.valor.lowercase()) {
                             "alto" -> if (isSelected) iconAltoSel else iconAlto
                             "medio" -> if (isSelected) iconMedioSel else iconMedio
@@ -257,7 +393,22 @@ fun MapaScreen(
                         zIndex = if (esRuta) (if (isSelected) 3f else 2.5f) else (if (isSelected) 2f else 1f),
                         title = cliente.nombreNegocio,
                         icon = markerIcon ?: BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_RED),
-                        onClick = { viewModel.selectCliente(cliente); scope.launch { viewModel.cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(LatLng(cliente.ubicacionLat, cliente.ubicacionLng), 16.5f), 800) }; true }
+                        onClick = { 
+                            viewModel.selectCliente(cliente)
+                            scope.launch { 
+                                viewModel.cameraPositionState.animate(
+                                    update = CameraUpdateFactory.newCameraPosition(
+                                        CameraPosition.Builder()
+                                            .target(LatLng(cliente.ubicacionLat, cliente.ubicacionLng))
+                                            .zoom(17.5f)
+                                            .tilt(0f) // Vista plana para clientes
+                                            .build()
+                                    ), 
+                                    durationMs = 1200
+                                )
+                            }
+                            true 
+                        }
                     )
                 }
             }
@@ -457,9 +608,11 @@ fun MapaScreen(
 
             // 📊 RESUMEN DE CATEGORÍAS (Solo si están activos los clientes)
             val listaActualResumen = if (uiState.modoHojaRuta) uiState.clientesRuta else uiState.clientes
-            val vCount = listaActualResumen.count { it.valor.lowercase().trim() == "alto" }
-            val aCount = listaActualResumen.count { it.valor.lowercase().trim() == "medio" }
-            val rCount = listaActualResumen.count { it.valor.lowercase().trim() == "bajo" }
+            
+            val visitadosCount = uiState.clientesVisitadosHoy.size
+            val vCount = listaActualResumen.count { !uiState.clientesVisitadosHoy.containsKey(it.id) && it.valor.lowercase().trim() == "alto" }
+            val aCount = listaActualResumen.count { !uiState.clientesVisitadosHoy.containsKey(it.id) && it.valor.lowercase().trim() == "medio" }
+            val rCount = listaActualResumen.count { !uiState.clientesVisitadosHoy.containsKey(it.id) && it.valor.lowercase().trim() == "bajo" }
 
             AnimatedVisibility(
                 visible = activo && listaActualResumen.isNotEmpty(),
@@ -473,10 +626,19 @@ fun MapaScreen(
                     border = BorderStroke(1.dp, if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.05f))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        // VISITADOS (NEGRO)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(8.dp).background(Color.Black, CircleShape))
+                            Spacer(Modifier.width(4.dp))
+                            Text(text = "$visitadosCount", fontSize = 10.sp, fontWeight = FontWeight.Black)
+                        }
+                        
+                        Box(Modifier.width(1.dp).height(12.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)))
+
                         // VERDE (ALTO)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(8.dp).background(DelisaGreen, CircleShape))
@@ -524,25 +686,124 @@ fun MapaScreen(
 
         // 📇 TARJETAS INFERIORES
         Column(modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 16.dp).zIndex(10f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            
+            // 🚨 CASO: SIN RUTA PROGRAMADA PARA HOY (SOLO VENDEDORES)
+            var showSinRuta by remember(uiState.sinRutaParaHoy) { mutableStateOf(uiState.sinRutaParaHoy) }
+            
+            if (showSinRuta && !uiState.modoHojaRuta) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().shadow(8.dp, RoundedCornerShape(20.dp)),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                ) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.error.copy(0.1f), CircleShape), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.EventBusy, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(22.dp))
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("HOY NO TIENE RUTA ASIGNADA", fontWeight = FontWeight.Black, fontSize = 14.sp)
+                            val diaFull = when(uiState.diaHoy) {
+                                "Lun" -> "LUNES"
+                                "Mar" -> "MARTES"
+                                "Mie" -> "MIÉRCOLES"
+                                "Jue" -> "JUEVES"
+                                "Vie" -> "VIERNES"
+                                "Sab" -> "SÁBADO"
+                                "Dom" -> "DOMINGO"
+                                else -> uiState.diaHoy.uppercase()
+                            }
+                            Text("$diaFull - SEMANA ${uiState.cicloHoy}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(onClick = { showSinRuta = false }) {
+                            Icon(Icons.Default.Close, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
             if (uiState.modoHojaRuta && uiState.itinerarioActivo != null) {
-                Card(modifier = Modifier.fillMaxWidth().shadow(8.dp, RoundedCornerShape(20.dp)), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.5.dp, WarningOrange.copy(alpha = 0.4f))) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(36.dp).background(WarningOrange.copy(alpha = 0.1f), CircleShape), contentAlignment = Alignment.Center) { Icon(Icons.AutoMirrored.Filled.Assignment, null, tint = WarningOrange, modifier = Modifier.size(20.dp)) }
-                        Spacer(Modifier.width(14.dp))
+                val visitadosEnHoja = uiState.clientesRuta.count { uiState.clientesVisitadosHoy.containsKey(it.id) }
+                val totalEnHoja = uiState.clientesRuta.size
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shadow(8.dp, RoundedCornerShape(20.dp)), 
+                    shape = RoundedCornerShape(20.dp), 
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), 
+                    border = BorderStroke(1.5.dp, WarningOrange.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = if (esPantallaPequena) 12.dp else 16.dp, vertical = 10.dp), 
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(if (esPantallaPequena) 32.dp else 36.dp).background(WarningOrange.copy(alpha = 0.1f), CircleShape), 
+                            contentAlignment = Alignment.Center
+                        ) { 
+                            Icon(Icons.AutoMirrored.Filled.Assignment, null, tint = WarningOrange, modifier = Modifier.size(if (esPantallaPequena) 18.dp else 20.dp)) 
+                        }
+                        Spacer(Modifier.width(if (esPantallaPequena) 10.dp else 14.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 uiState.itinerarioActivo?.let { iti ->
-                                    Text(text = iti.rutaId.uppercase(), color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Black)
-                                    Spacer(Modifier.width(8.dp)); Surface(color = WarningOrange, shape = RoundedCornerShape(6.dp)) { Text(text = "${uiState.clientesRuta.size} PUNTOS", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) }
+                                    Text(
+                                        text = iti.rutaId.uppercase(), 
+                                        color = MaterialTheme.colorScheme.onSurface, 
+                                        fontSize = if (esPantallaPequena) 12.sp else 14.sp, 
+                                        fontWeight = FontWeight.Black,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(color = WarningOrange, shape = RoundedCornerShape(6.dp)) { 
+                                        Text(
+                                            text = "$visitadosEnHoja / $totalEnHoja", 
+                                            color = Color.White, 
+                                            fontSize = if (esPantallaPequena) 8.sp else 9.sp, 
+                                            fontWeight = FontWeight.Black, 
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) 
+                                    }
+                                    
+                                    // 🚀 VALOR ESTIMADO DE RUTA
+                                    Spacer(Modifier.weight(1f))
+                                    Text(
+                                        text = fmtMoneda.format(uiState.metaRuta),
+                                        color = DelisaRed,
+                                        fontSize = if (esPantallaPequena) 13.sp else 15.sp,
+                                        fontWeight = FontWeight.Black,
+                                        maxLines = 1
+                                    )
                                 }
                             }
                             uiState.itinerarioActivo?.let { iti ->
-                                val diaC = when(iti.diaSemana) { "Lun" -> "Lunes"; "Mar" -> "Martes"; "Mie" -> "Miércoles"; "Jue" -> "Jueves"; "Vie" -> "Viernes"; "Sab" -> "Sábado"; else -> iti.diaSemana }
-                                Text(text = "$diaC - Semana ${iti.frecuencia}", color = WarningOrange, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                val diaC = when(iti.diaSemana) { "Lun" -> "LUNES"; "Mar" -> "MARTES"; "Mie" -> "MIÉRCOLES"; "Jue" -> "JUEVES"; "Vie" -> "VIERNES"; "Sab" -> "SÁBADO"; else -> iti.diaSemana.uppercase() }
+                                val cicloVisual = if (iti.frecuencia == "Par" || iti.frecuencia == "A") "A" else if (iti.frecuencia == "Non" || iti.frecuencia == "B") "B" else iti.frecuencia
+                                val faltan = (totalEnHoja - visitadosEnHoja).coerceAtLeast(0)
+                                Text(
+                                    text = if (faltan == 0) "✅ RUTA COMPLETADA ($diaC - SEMANA $cicloVisual)" else "FALTAN $faltan CLIENTES ($diaC - SEMANA $cicloVisual)", 
+                                    color = if (faltan == 0) DelisaGreenDark else WarningOrange, 
+                                    fontSize = if (esPantallaPequena) 9.sp else 10.sp, 
+                                    fontWeight = FontWeight.Black,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
-                        VerticalDivider(Modifier.height(30.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-                        IconButton(onClick = { viewModel.limpiarHojaRuta() }, modifier = Modifier.padding(start = 8.dp).size(32.dp)) { Icon(Icons.Default.Close, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
+                        VerticalDivider(
+                            Modifier.height(30.dp).padding(horizontal = if (esPantallaPequena) 4.dp else 8.dp), 
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                        )
+                        IconButton(
+                            onClick = { viewModel.limpiarHojaRuta() }, 
+                            modifier = Modifier.size(if (esPantallaPequena) 28.dp else 32.dp)
+                        ) { 
+                            Icon(Icons.Default.Close, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(if (esPantallaPequena) 16.dp else 18.dp)) 
+                        }
                     }
                 }
             }
@@ -552,9 +813,25 @@ fun MapaScreen(
 
         // DIALOGOS
         if (showRouteSelector) {
-            var selRuta by remember { mutableStateOf(uiState.filtroRuta.ifEmpty { uiState.listaRutas.getOrNull(1) ?: "" }) }
-            var selDia by remember { mutableStateOf("Lun") }
-            var selCiclo by remember { mutableStateOf("Par") }
+            // 🎯 Lógica de Pre-selección de Ruta Robusta
+            val rutaInicial = remember(uiState.miRuta, uiState.filtroRuta, uiState.listaRutas) {
+                val rFiltro = uiState.filtroRuta
+                val rMia = uiState.miRuta
+                val listaReal = uiState.listaRutas.filter { it != "Todas las Rutas" }
+                
+                when {
+                    // 1. Si hay un filtro de búsqueda activo (que no sea "Todas"), priorizarlo
+                    rFiltro.isNotEmpty() && rFiltro != "Todas las Rutas" -> rFiltro
+                    // 2. Si el usuario tiene una ruta asignada y está en la lista, usarla
+                    !rMia.isNullOrEmpty() -> rMia
+                    // 3. Si no, tomar la primera de la lista disponible
+                    else -> listaReal.firstOrNull() ?: ""
+                }
+            }
+
+            var selRuta by remember { mutableStateOf(rutaInicial) }
+            var selDia by remember { mutableStateOf(if (uiState.diaHoy == "Dom" || uiState.diaHoy.isEmpty()) "Lun" else uiState.diaHoy) }
+            var selCiclo by remember { mutableStateOf(uiState.cicloHoy.ifEmpty { "A" }) }
             AlertDialog(
                 onDismissRequest = { showRouteSelector = false },
                 title = { 
@@ -638,7 +915,7 @@ fun MapaScreen(
                             Text("CICLO / SEMANA", fontSize = 10.sp, fontWeight = FontWeight.Black, color = DelisaRed, letterSpacing = 1.sp)
                             Spacer(Modifier.height(12.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                                listOf("Par", "Non").forEach { c ->
+                                listOf("A", "B").forEach { c ->
                                     val isSelected = selCiclo == c
                                     Surface(
                                         onClick = { selCiclo = c },
@@ -769,5 +1046,71 @@ fun bitmapDescriptorFromVectorLocallyResized(context: Context, vectorResId: Int,
     val canvas = Canvas(bitmap)
     vectorDrawable.setBounds(0, 0, width, height)
     vectorDrawable.draw(canvas)
+    return BitmapDescriptorFactory.fromBitmap(bitmap)
+}
+
+/**
+ * 🚀 Genera un marcador negro que incluye el nombre del negocio y el monto vendido hoy.
+ */
+fun createVisitedMarkerBitmap(context: Context, name: String, amount: String, isSelected: Boolean): BitmapDescriptor {
+    val markerWidth = if (isSelected) 130 else 100
+    val markerHeight = if (isSelected) 208 else 160
+    
+    // Configuración de pinceles
+    val namePaint = Paint().apply {
+        color = android.graphics.Color.YELLOW // Nombre en amarillo
+        textSize = 24f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        isAntiAlias = true
+    }
+
+    val amountPaint = Paint().apply {
+        color = android.graphics.Color.WHITE // Monto en blanco
+        textSize = 24f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        isAntiAlias = true
+    }
+
+    // 1. Calcular dimensiones
+    val cleanName = if (name.length > 12) name.take(10) + ".." else name
+    
+    val nameWidth = namePaint.measureText("$cleanName: ")
+    val amountWidth = amountPaint.measureText(amount)
+    val totalTextWidth = nameWidth + amountWidth
+    val labelWidth = totalTextWidth + 40f
+    
+    // 2. Crear Bitmap
+    val bmpWidth = labelWidth.coerceAtLeast(markerWidth + 60f).toInt()
+    val bmpHeight = markerHeight + 70
+    val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val centerX = bmpWidth / 2f
+    
+    // 3. Dibujar Etiqueta (Burbuja negra)
+    val bgRect = RectF(centerX - labelWidth/2f, 0f, centerX + labelWidth/2f, 50f)
+    val bgPaint = Paint().apply {
+        color = android.graphics.Color.BLACK
+        alpha = 200
+        isAntiAlias = true
+    }
+    canvas.drawRoundRect(bgRect, 12f, 12f, bgPaint)
+    
+    // Dibujar textos centrados en la burbuja
+    val startX = centerX - totalTextWidth / 2f
+    canvas.drawText("$cleanName: ", startX, 35f, namePaint)
+    canvas.drawText(amount, startX + nameWidth, 35f, amountPaint)
+
+    // 4. Dibujar el Marcador Negro debajo
+    val vectorDrawable = ContextCompat.getDrawable(context, R.drawable.marcadornegro)
+    vectorDrawable?.let {
+        it.setBounds(
+            (centerX - markerWidth/2f).toInt(), 
+            60, 
+            (centerX + markerWidth/2f).toInt(), 
+            bmpHeight
+        )
+        it.draw(canvas)
+    }
+
     return BitmapDescriptorFactory.fromBitmap(bitmap)
 }

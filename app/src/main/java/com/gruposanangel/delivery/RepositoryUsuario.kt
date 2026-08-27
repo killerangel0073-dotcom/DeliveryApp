@@ -1,14 +1,21 @@
 package com.gruposanangel.delivery
 
+import android.content.Context
 import android.util.Log
 import com.google.firebase.firestore.DocumentReference
+import com.google.firebase.firestore.FirebaseFirestore
 import com.gruposanangel.delivery.data.FirebaseDataSource
 import com.gruposanangel.delivery.data.UsuarioDao
 import com.gruposanangel.delivery.data.UsuarioEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URL
 
 /**
  * Repositorio de Usuarios refactorizado para Delisa Botanas.
@@ -30,6 +37,18 @@ class RepositoryUsuario(
      * Sincroniza los datos del usuario desde Firebase a la base de datos local (Room).
      */
     suspend fun syncUsuario(uid: String) {
+        // Obtenemos el contexto de alguna manera segura o simplemente usamos uno global
+        // Para no romper la firma, buscaremos si podemos obtener el contexto.
+        // Pero como es un suspend fun, lo mejor es que quien lo llame pase el contexto si quiere descargar fotos.
+        // Por ahora, para no romper nada, haremos que la descarga sea opcional.
+        syncUsuarioInterno(null, uid)
+    }
+
+    suspend fun syncUsuario(context: Context, uid: String) {
+        syncUsuarioInterno(context, uid)
+    }
+
+    private suspend fun syncUsuarioInterno(context: Context?, uid: String) {
         try {
             val userData = firebaseDataSource.descargarPerfilUsuario(uid) ?: return
 
@@ -46,6 +65,17 @@ class RepositoryUsuario(
             val createdTime = (userData["created_time"] as? com.google.firebase.Timestamp)?.toDate()?.time
             val credencialElector = userData["credencialElector"] as? String
 
+            // --- BLINDAJE DE IMAGEN OFFLINE ---
+            var localPath: String? = usuarioDao.obtenerPorId(uid)?.localPhotoPath
+            if (!photoUrl.isNullOrEmpty() && context != null) {
+                val currentUrl = usuarioDao.obtenerPorId(uid)?.photoUrl
+                
+                // Solo descargamos si no existe localmente o si la URL cambió
+                if (localPath == null || photoUrl != currentUrl || !File(localPath!!).exists()) {
+                    localPath = descargarFotoUsuario(context, photoUrl, uid)
+                }
+            }
+
             // jefeDirecto
             val jefeDirectoRef = userData["jefeDirecto"] as? DocumentReference
             var jefeDirectoId: String? = null
@@ -60,13 +90,18 @@ class RepositoryUsuario(
             val rutaRef = userData["rutaAsignada"] as? DocumentReference
             var ultimaRutaId: String? = null
             var ultimaRutaNombre: String? = null
+            var rutaEspejoId: String? = null
             var ultimoAlmacenId: String? = null
             var ultimoAlmacenNombre: String? = null
 
             if (rutaRef != null) {
                 val rutaSnap = rutaRef.get().await()
                 ultimaRutaId = rutaSnap.id
+                // 🔥 IDENTIDAD REAL: El nombre de la ruta que opera el vendedor (ej: R1C)
                 ultimaRutaNombre = rutaSnap.getString("nombre") ?: rutaSnap.id
+                
+                // 🔥 IDENTIDAD COMERCIAL (ESPEJO): De dónde toma los clientes (ej: R1)
+                rutaEspejoId = rutaSnap.getString("rutaClientesId")
 
                 val almacenRef = rutaSnap.get("almacenAsignado") as? DocumentReference
                 if (almacenRef != null) {
@@ -91,7 +126,8 @@ class RepositoryUsuario(
                 if (rutaCoberturaRef != null) {
                     val rutaSnap = rutaCoberturaRef.get().await()
                     ultimaRutaId = rutaSnap.id
-                    ultimaRutaNombre = rutaSnap.getString("nombre") ?: rutaSnap.id
+                    // 🔥 Soporte espejo también en cobertura
+                    ultimaRutaNombre = rutaSnap.getString("rutaClientesId") ?: rutaSnap.getString("nombre") ?: rutaSnap.id
                 }
 
                 // 2. Determinar Almacenes Permitidos
@@ -128,6 +164,7 @@ class RepositoryUsuario(
                 nombre = nombre,
                 email = email,
                 photoUrl = photoUrl,
+                localPhotoPath = localPath,
                 puestoTrabajo = puestoTrabajo,
                 licenciaConducir = licencia,
                 activo = activo,
@@ -140,6 +177,7 @@ class RepositoryUsuario(
                 jefeDirectoNombre = jefeDirectoNombre,
                 ultimaRutaId = ultimaRutaId,
                 ultimaRutaNombre = ultimaRutaNombre,
+                rutaEspejoId = rutaEspejoId,
                 ultimoAlmacenId = ultimoAlmacenId,
                 ultimoAlmacenNombre = ultimoAlmacenNombre,
                 almacenesConfig = listaAlmacenesFinal.joinToString(","),
@@ -154,6 +192,54 @@ class RepositoryUsuario(
 
         } catch (e: Exception) {
             Log.e("RepositoryUsuario", "Error al sincronizar usuario: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Descarga físicamente la foto del usuario al almacenamiento interno para soporte Offline.
+     */
+    private suspend fun descargarFotoUsuario(context: Context, urlStr: String, uid: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val directory = File(context.filesDir, "profile_pics")
+            if (!directory.exists()) directory.mkdirs()
+            
+            val file = File(directory, "${uid}.jpg")
+            val url = URL(urlStr)
+            
+            url.openStream().use { input ->
+                FileOutputStream(file).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            
+            Log.d("RepositoryUsuario", "📸 Foto descargada localmente para $uid: ${file.absolutePath}")
+            file.absolutePath
+        } catch (e: Exception) {
+            Log.e("RepositoryUsuario", "❌ Error descargando foto de $uid: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Sincroniza todos los vendedores activos para que el Admin tenga el Dashboard blindado.
+     */
+    suspend fun sincronizarTodosLosVendedores(context: Context) = withContext(Dispatchers.IO) {
+        try {
+            Log.d("RepositoryUsuario", "🛡️ Sincronizando perfiles de todo el equipo (Admin Mode)")
+            val dbFirestore = FirebaseFirestore.getInstance()
+            val snap = dbFirestore.collection("users")
+                .whereIn("puestoTrabajo", listOf("Vendedor", "Vendedor Suplente", "Vendedor Foráneo", "Suplente"))
+                .get().await()
+                
+            snap.documents.forEach { doc ->
+                // Solo sincronizamos si está activo
+                if (doc.getString("status") == "ACTIVO") {
+                    syncUsuario(context, doc.id)
+                }
+            }
+            Log.d("RepositoryUsuario", "✅ Sincronización masiva de perfiles completada")
+        } catch (e: Exception) {
+            Log.e("RepositoryUsuario", "Error en sincronización masiva de perfiles: ${e.message}")
         }
     }
 
@@ -173,16 +259,29 @@ class RepositoryUsuario(
     }
 
     /**
+     * Devuelve un Flow de todos los vendedores activos desde Room.
+     */
+    fun obtenerTodosVendedoresFlow(): Flow<List<UsuarioEntity>> {
+        return usuarioDao.obtenerTodosVendedoresFlow()
+    }
+
+    /**
      * Obtiene el UID actual (si existe sesión activa en Firebase).
      */
     fun getUidActual(): String? = firebaseDataSource.getUidActual()
 
     /**
-     * Cierra la sesión en Firebase y limpia los datos locales en Room.
+     * Cierra la sesión en Firebase y limpia los datos locales del perfil.
+     * Nota: La limpieza total de tablas se realiza en MainActivity.cerrarSesion() para mayor seguridad.
      */
     suspend fun cerrarSesion() {
-        firebaseDataSource.cerrarSesion()
-        usuarioDao.limpiarTabla()
+        try {
+            firebaseDataSource.cerrarSesion()
+            usuarioDao.limpiarTabla()
+            Log.d("RepositoryUsuario", "Sesión cerrada y perfil local eliminado.")
+        } catch (e: Exception) {
+            Log.e("RepositoryUsuario", "Error durante cerrarSesion: ${e.message}")
+        }
     }
 
     suspend fun obtenerTokensDirectivos(): List<String> {
@@ -204,8 +303,8 @@ class RepositoryUsuario(
         return usuarioDao.obtenerPorId(uid)
     }
 
-    suspend fun sincronizarVendedorLocal(uid: String) {
-        syncUsuario(uid)
+    suspend fun sincronizarVendedorLocal(context: Context, uid: String) {
+        syncUsuario(context, uid)
     }
 
     suspend fun obtenerUsuarioLocal(uid: String): UsuarioEntity? {

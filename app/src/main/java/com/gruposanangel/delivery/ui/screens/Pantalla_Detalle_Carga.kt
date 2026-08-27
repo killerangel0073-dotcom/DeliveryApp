@@ -51,10 +51,14 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PantallaDetalleCarga(
-    navController: NavController
+    navController: NavController,
+    cargaId: String? = null
 ) {
     val context = LocalContext.current
-    val cargaBase = remember { navController.previousBackStackEntry?.savedStateHandle?.get<Plantila_carga>("carga") }
+    val cargaBase = remember { 
+        navController.previousBackStackEntry?.savedStateHandle?.get<Plantila_carga>("carga") 
+        ?: if (cargaId != null) Plantila_carga(id = cargaId) else null
+    }
 
     if (cargaBase == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

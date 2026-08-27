@@ -6,6 +6,11 @@ import com.gruposanangel.delivery.data.RepositoryCliente
 import com.gruposanangel.delivery.data.RepositoryGasto
 import com.gruposanangel.delivery.data.RepositoryInventario
 import com.google.firebase.firestore.FirebaseFirestore
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager as AndroidWorkManager
+import com.gruposanangel.delivery.SegundoPlano.MasterSyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -22,10 +27,35 @@ class SyncManager(
     private val gastoRepository: RepositoryGasto,
     private val clienteRepository: RepositoryCliente,
     private val inventarioRepository: RepositoryInventario,
+    private val usuarioRepository: RepositoryUsuario,
     private val context: Context
 ) {
     private val db = FirebaseFirestore.getInstance()
     private val TAG = "SyncManager"
+
+    /**
+     * Lanza la sincronización pesada mediante WorkManager para que sea resiliente y en segundo plano.
+     */
+    fun lanzarSincronizacionMaestraWorker(uid: String, esAdmin: Boolean) {
+        val data = Data.Builder()
+            .putString("uid", uid)
+            .putBoolean("esAdmin", esAdmin)
+            .build()
+
+        val syncRequest = OneTimeWorkRequestBuilder<MasterSyncWorker>()
+            .setInputData(data)
+            .addTag("MasterSync")
+            .build()
+
+        AndroidWorkManager.getInstance(context)
+            .enqueueUniqueWork(
+                "MasterSync_$uid",
+                ExistingWorkPolicy.KEEP, // Si ya hay uno corriendo, no lo interrumpimos
+                syncRequest
+            )
+        
+        Log.d(TAG, "🚀 MasterSyncWorker encolado para UID: $uid")
+    }
 
     /**
      * Ejecuta una sincronización completa de la unidad operativa.
@@ -35,13 +65,18 @@ class SyncManager(
         try {
             Log.d(TAG, "🛡️ Iniciando Sincronización de Blindaje (Local-First) para UID: $uid")
 
-            // 1. SINCRONIZAR CLIENTES (Prioridad Alta)
-            clienteRepository.descargarClientesFirebase(context)
+            // 1. SINCRONIZAR CLIENTES (Prioridad Alta - Forzamos Full en Sync Maestra)
+            clienteRepository.descargarClientesFirebase(context, forceFullSync = true)
 
             // 2. SINCRONIZAR INVENTARIO
             inventarioRepository.descargarProductosFirebase(uid)
 
-            // 3. SINCRONIZAR VENTAS (90 DÍAS)
+            // 3. BLINDAJE DE PERFILES (Solo si es Admin para el Dashboard)
+            if (esAdmin) {
+                usuarioRepository.sincronizarTodosLosVendedores(context)
+            }
+
+            // 4. SINCRONIZAR VENTAS (90 DÍAS)
             val cal = Calendar.getInstance()
             val hoy = cal.timeInMillis
             cal.add(Calendar.DAY_OF_YEAR, -90)

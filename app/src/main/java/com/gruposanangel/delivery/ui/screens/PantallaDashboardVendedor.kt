@@ -34,6 +34,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -157,7 +159,9 @@ fun PantallaDashboardVendedor(
                     } else {
                         bluetoothLauncher.launch(bluetoothPermissions)
                     }
-                }
+                },
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = { viewModel.refresh(context) }
             )
 
             if (uiState.isLoading) {
@@ -195,7 +199,9 @@ fun DashboardVendedorView(
     onGastoRegistrado: (Double, String, String, () -> Unit) -> Unit,
     onMetaFriturasChange: (Int) -> Unit,
     onFechaFiltroChange: (Long, Long) -> Unit,
-    onConfigurarImpresora: () -> Unit
+    onConfigurarImpresora: () -> Unit,
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {}
 ) {
     val formatoMoneda = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX"))
     var showConfirmDialog by remember { mutableStateOf(false) }
@@ -284,8 +290,13 @@ fun DashboardVendedorView(
         }
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        // 🔝 FILA DE ESTADO SUPERIOR
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            // 🔝 FILA DE ESTADO SUPERIOR
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -424,7 +435,7 @@ fun DashboardVendedorView(
                         color = MaterialTheme.colorScheme.onSurface,
                         icon = Icons.Default.CalendarMonth,
                         formato = formatoMoneda,
-                        modifier = Modifier.width(160.dp).height(115.dp)
+                        modifier = Modifier.width(160.dp).height(125.dp)
                     ) {
                         onNavigate("REPORTE_SEMANAL")
                     }
@@ -437,7 +448,7 @@ fun DashboardVendedorView(
                         color = DelisaRed,
                         icon = Icons.Default.Flag,
                         formato = formatoMoneda,
-                        modifier = Modifier.width(160.dp).height(115.dp)
+                        modifier = Modifier.width(160.dp).height(125.dp)
                     ) {
                     }
                 }
@@ -473,8 +484,11 @@ fun DashboardVendedorView(
             onCalendarClick = { showDatePicker = true }
         )
 
-        // 🔥 NUEVA SECCIÓN: DESGLOSE POR PERFIL (Siempre visible si hay múltiples perfiles)
-        if (uiState.perfilesVenta.size > 1) {
+        // 🔥 NUEVA SECCIÓN: DESGLOSE POR PERFIL (Visible si hay múltiples o si es Frituras para ver la meta)
+        val mostrarBreakdown = (uiState.perfilesVenta.size > 1) || 
+                              uiState.perfilesVenta.any { it.nombre.trim().equals("Frituras", ignoreCase = true) }
+        
+        if (mostrarBreakdown && uiState.ventasPorPerfil.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
             BreakdownPerfiles(
                 breakdown = uiState.ventasPorPerfil,
@@ -504,6 +518,7 @@ fun DashboardVendedorView(
         )
         Spacer(Modifier.height(40.dp))
     }
+}
 
     if (showMetaDialog) {
         var tempMeta by remember { mutableStateOf(uiState.metaPiezasFrituras.toString()) }
@@ -862,7 +877,7 @@ fun BloqueBolso(
 
     Card(
         modifier = modifier
-            .height(115.dp)
+            .height(125.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -871,7 +886,7 @@ fun BloqueBolso(
             .clip(RoundedCornerShape(24.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material.ripple.rememberRipple(bounded = true, color = DelisaGreen.copy(0.1f)),
+                indication = ripple(color = DelisaGreen.copy(0.1f)),
                 onClick = onClick
             ),
         shape = RoundedCornerShape(24.dp),
@@ -880,7 +895,7 @@ fun BloqueBolso(
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(14.dp), 
+                .padding(12.dp), 
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
@@ -966,7 +981,7 @@ fun AccionCardVendedor(
 
     Card(
         modifier = modifier
-            .height(115.dp)
+            .height(125.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -975,7 +990,7 @@ fun AccionCardVendedor(
             .clip(RoundedCornerShape(20.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material.ripple.rememberRipple(bounded = true, color = color.copy(alpha = 0.1f)),
+                indication = ripple(color = color.copy(alpha = 0.1f)),
                 onClick = onClick
             ),
         shape = RoundedCornerShape(20.dp),
@@ -1146,7 +1161,7 @@ fun VentaSecundariaCard(
 
     Card(
         modifier = modifier
-            .height(115.dp)
+            .height(125.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -1155,7 +1170,7 @@ fun VentaSecundariaCard(
             .clip(RoundedCornerShape(20.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material.ripple.rememberRipple(bounded = true, color = color.copy(alpha = 0.2f)),
+                indication = ripple(color = color.copy(alpha = 0.2f)),
                 onClick = onClick
             ),
         shape = RoundedCornerShape(20.dp), 

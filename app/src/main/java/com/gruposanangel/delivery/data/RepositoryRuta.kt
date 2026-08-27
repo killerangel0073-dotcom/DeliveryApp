@@ -114,11 +114,61 @@ class RepositoryRuta(
                 }
             )
 
-            db.collection("rutas_itinerarios")
-                .document(itinerario.id)
-                .set(data, SetOptions.merge())
-                .await()
-            Log.d(TAG, "Itinerario guardado (Limpio): ${itinerario.id}")
+            // 🚀 Operación Atómica en Firestore
+            val itinerarioId = itinerario.id
+            
+            // 1. Obtener estado previo para saber quiénes entran y quiénes salen
+            val docAnterior = db.collection("rutas_itinerarios").document(itinerarioId).get().await()
+            val clientesAnteriores = docAnterior.toObject(Itinerario::class.java)
+                ?.clientesOrdenados?.map { it.clienteId }?.toSet() ?: emptySet()
+            
+            val clientesNuevos = itinerario.clientesOrdenados.map { it.clienteId }.toSet()
+
+            val agregados = clientesNuevos - clientesAnteriores
+            val eliminados = clientesAnteriores - clientesNuevos
+
+            val batch = db.batch()
+            
+            // 2. Guardar el itinerario
+            batch.set(db.collection("rutas_itinerarios").document(itinerarioId), data, SetOptions.merge())
+
+            // 3. Actualizar campo 'itinerarios' en los documentos de los Clientes (Desnormalización para velocidad)
+            agregados.forEach { id ->
+                val ref = db.collection("clientes").document(id)
+                batch.update(ref, "itinerarios", com.google.firebase.firestore.FieldValue.arrayUnion(itinerarioId))
+            }
+            
+            eliminados.forEach { id ->
+                val ref = db.collection("clientes").document(id)
+                batch.update(ref, "itinerarios", com.google.firebase.firestore.FieldValue.arrayRemove(itinerarioId))
+            }
+
+            batch.commit().await()
+
+            // 4. Actualizar en local (Room) para feedback inmediato
+            withContext(Dispatchers.IO) {
+                agregados.forEach { id ->
+                    val cliente = clienteDao.getClientePorId(id)
+                    cliente?.let {
+                        val listaActual = it.itinerarios?.toMutableList() ?: mutableListOf()
+                        if (!listaActual.contains(itinerarioId)) {
+                            listaActual.add(itinerarioId)
+                            clienteDao.update(it.copy(itinerarios = listaActual))
+                        }
+                    }
+                }
+                eliminados.forEach { id ->
+                    val cliente = clienteDao.getClientePorId(id)
+                    cliente?.let {
+                        val listaActual = it.itinerarios?.toMutableList() ?: mutableListOf()
+                        if (listaActual.remove(itinerarioId)) {
+                            clienteDao.update(it.copy(itinerarios = listaActual))
+                        }
+                    }
+                }
+            }
+
+            Log.d(TAG, "Itinerario y clientes sincronizados: $itinerarioId")
         } catch (e: Exception) {
             Log.e(TAG, "Error guardando itinerario", e)
             throw e

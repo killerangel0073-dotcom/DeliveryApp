@@ -191,7 +191,9 @@ class MovimientosViewModel(
             it.copy(
                 origen = nuevoOrigen,
                 destino = "Selecciona Destino",
-                cantidades = emptyMap()
+                cantidades = emptyMap(),
+                mostrarDialogoExito = false,
+                ordenCreadaExito = false
             ) 
         }
         
@@ -199,6 +201,10 @@ class MovimientosViewModel(
         _almacenSeleccionado.value = nuevoOrigen
 
         guardarEstado()
+    }
+
+    fun dismissSuccessDialog() {
+        _uiState.update { it.copy(mostrarDialogoExito = false, ordenCreadaExito = false) }
     }
 
     fun limpiarCantidades() {

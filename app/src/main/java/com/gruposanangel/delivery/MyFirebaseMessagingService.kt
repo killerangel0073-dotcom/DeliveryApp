@@ -95,8 +95,13 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
 
         val intentAction = when (data["tipo"]) {
-            "CARGA_NUEVA" -> "OPEN_NOTIFICACIONES"
+            "CARGA_NUEVA" -> {
+                if (data["ordenId"] != null || data["referenciaId"] != null) "OPEN_DETALLE_CARGA" 
+                else "OPEN_NOTIFICACIONES"
+            }
+            "ARQUEO", "LIQUIDACION" -> "OPEN_DETALLE_ARQUEO"
             "VENTA_NUEVA" -> "OPEN_VENTA_DETALLE"
+            "CLIENTE_NUEVA", "CLIENTE_NUEVO" -> "OPEN_CLIENTE_DETALLE"
             "JORNADA" -> "OPEN_DASHBOARD_ADMIN"
             else -> "OPEN_MAPA"
         }

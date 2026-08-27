@@ -21,7 +21,8 @@ data class VendedorUbicacion(
     val speed: Double,
     val battery: Int,
     val status: String,
-    val timestamp: Timestamp
+    val timestamp: Timestamp,
+    val bearing: Float = 0f // 🔥 Nuevo: Dirección de la brújula/movimiento
 )
 
 data class Cliente(

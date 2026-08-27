@@ -96,12 +96,20 @@ fun Navegador(
             PantallaNotificaciones(navController)
         }
 
-        composable("DETALLE_CARGA") {
-            PantallaDetalleCarga(navController)
+        composable(
+            route = "DETALLE_CARGA?cargaId={cargaId}",
+            arguments = listOf(navArgument("cargaId") { type = NavType.StringType; nullable = true })
+        ) { backStackEntry ->
+            val cargaId = backStackEntry.arguments?.getString("cargaId")
+            PantallaDetalleCarga(navController, cargaId)
         }
 
-        composable("DETALLE_ARQUEO") {
-            PantallaDetalleArqueo(navController)
+        composable(
+            route = "DETALLE_ARQUEO?cargaId={cargaId}",
+            arguments = listOf(navArgument("cargaId") { type = NavType.StringType; nullable = true })
+        ) { backStackEntry ->
+            val cargaId = backStackEntry.arguments?.getString("cargaId")
+            PantallaDetalleArqueo(navController, cargaId)
         }
 
         composable("INVENTARIO_VENDEDOR") {
@@ -155,8 +163,9 @@ fun Navegador(
             if (repository != null) {
                 val db = AppDatabase.getDatabase(context)
                 val repoRuta = RepositoryRuta(db.rutaDao(), db.clienteDao())
+                val ventaRepo = VentaRepository(db.VentaDao(), db.productoDao())
                 val mapaViewModel: com.gruposanangel.delivery.ui.screens.MapaViewModel = viewModel(
-                    factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta)
+                    factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta, ventaRepo)
                 )
                 com.gruposanangel.delivery.ui.screens.MapaScreen(navController = navController, viewModel = mapaViewModel)
             }
@@ -453,11 +462,38 @@ fun Navegador(
                     launchSingleTop = true
                 }
             }
+            "OPEN_DETALLE_CARGA" -> {
+                val cargaId = intentExtras?.getString("ordenId") ?: intentExtras?.getString("referenciaId")
+                if (!cargaId.isNullOrEmpty()) {
+                    navController.navigate("DETALLE_CARGA?cargaId=$cargaId") {
+                        popUpTo(navController.graph.startDestinationId) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            }
+            "OPEN_DETALLE_ARQUEO" -> {
+                val cargaId = intentExtras?.getString("referenciaId") ?: intentExtras?.getString("ordenId")
+                if (!cargaId.isNullOrEmpty()) {
+                    navController.navigate("DETALLE_ARQUEO?cargaId=$cargaId") {
+                        popUpTo(navController.graph.startDestinationId) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            }
             "OPEN_VENTA_DETALLE" -> {
                 val ventaId = intentExtras?.getString("ventaId")
                 android.util.Log.d("NAV_DEBUG", "Tratando de abrir ventaId: $ventaId")
                 if (!ventaId.isNullOrEmpty()) {
                     navController.navigate("detalle_venta_admin/$ventaId") {
+                        popUpTo(navController.graph.startDestinationId) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+            }
+            "OPEN_CLIENTE_DETALLE" -> {
+                val clienteId = intentExtras?.getString("clienteId")
+                if (!clienteId.isNullOrEmpty()) {
+                    navController.navigate("detalle_cliente/$clienteId") {
                         popUpTo(navController.graph.startDestinationId) { inclusive = false }
                         launchSingleTop = true
                     }

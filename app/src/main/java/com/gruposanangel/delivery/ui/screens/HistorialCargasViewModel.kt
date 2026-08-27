@@ -186,11 +186,16 @@ class HistorialCargasViewModel(
                 
                 val productos = docs.map { d ->
                     val precio = catalogo.find { it.productoId == d.productoId }?.precio ?: 0.0
+                    
+                    // 🔥 CORRECCIÓN DE SIGNO: En auditorías, el 'cantidad' se guarda absoluto. 
+                    // Debemos recuperar el signo según el tipo de ajuste para que las sumas cuadren.
+                    val signo = if (d.tipo == "AJUSTE_ARQUEO_FALTANTE") -1 else 1
+
                     Plantilla_Producto(
                         id = d.productoId,
                         nombre = d.nombreProducto,
                         precio = precio,
-                        cantidad = d.cantidad // Diferencia
+                        cantidad = d.cantidad * signo // Diferencia con signo
                     )
                 }
 

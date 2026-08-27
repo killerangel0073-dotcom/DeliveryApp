@@ -17,7 +17,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.ripple.rememberRipple
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -256,7 +255,7 @@ fun PantallaVentasRoomContent(
                             .clip(RoundedCornerShape(24.dp)) 
                             .clickable(
                                 interactionSource = interactionSource,
-                                indication = rememberRipple(bounded = true, color = DelisaRed.copy(alpha = 0.12f)),
+                                indication = ripple(color = DelisaRed.copy(alpha = 0.12f)),
                                 onClick = { onVentaClick(item.venta) }
                             ), 
                         shape = RoundedCornerShape(24.dp), 

@@ -55,6 +55,7 @@ import com.google.android.gms.maps.model.BitmapDescriptorFactory
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
 import com.google.maps.android.compose.*
+import androidx.compose.material.icons.filled.Route
 
 
 
@@ -551,6 +552,22 @@ fun DetalleClienteScreen(
                         label = "Exhibidor",
                         value = c.tipoExhibidor
                     )
+
+                    Spacer(Modifier.height(16.dp))
+
+                    // 🔥 SECCIÓN DE HORARIO (NUEVA)
+                    if (!c.itinerarios.isNullOrEmpty()) {
+                        Text(
+                            "Horario de Visita",
+                            fontWeight = FontWeight.Black,
+                            fontSize = 18.sp,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                        
+                        c.itinerarios?.forEach { itiId ->
+                            HorarioItem(itiId)
+                        }
+                    }
                 }
             }
 
@@ -668,6 +685,52 @@ fun MapaClienteDetalle(
 }
 
 
+
+@Composable
+private fun HorarioItem(itinerarioId: String) {
+    // Formato esperado: Ruta1Delisa_Sab_Non o Ruta1Delisa_Sab_Todas
+    val parts = itinerarioId.split("_")
+    if (parts.size < 2) return
+
+    val ruta = parts[0]
+    val dia = when(parts[1]) {
+        "Lun" -> "Lunes"
+        "Mar" -> "Martes"
+        "Mie" -> "Miércoles"
+        "Jue" -> "Jueves"
+        "Vie" -> "Viernes"
+        "Sab" -> "Sábado"
+        else -> parts[1]
+    }
+    val ciclo = if (parts.size > 2) {
+        when(parts[2]) {
+            "Par", "A" -> "Semana A"
+            "Non", "B" -> "Semana B"
+            "Todas" -> "Semanal (Todas)"
+            else -> "Semana ${parts[2]}"
+        }
+    } else ""
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Route, null, tint = Color(0xFFFF0000), modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text("$dia - $ciclo", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(ruta, fontSize = 12.sp, color = Color.Gray)
+            }
+        }
+    }
+}
 
 @Composable
 private fun InfoItem(

@@ -7,6 +7,7 @@ import com.gruposanangel.delivery.data.VentaDao
 import com.gruposanangel.delivery.data.VentaEntity
 import com.gruposanangel.delivery.data.VentaDetalleEntity
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.*
 import com.gruposanangel.delivery.model.Plantilla_Producto
 import kotlinx.coroutines.tasks.await
@@ -24,6 +25,51 @@ class VentaRepository(
     private val ventaDao: VentaDao,
     private val productoDao: com.gruposanangel.delivery.data.ProductoDao
 ) {
+
+    private var salesListener: ListenerRegistration? = null
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    
+    // 🔥 Cache de rutas sincronizadas recientemente para evitar doble descarga (1 hora de validez)
+    private val rutasRecientes = mutableMapOf<String, Long>()
+    private val cacheTimeLimit = 60 * 60 * 1000L // 1 hora
+
+    fun escucharVentasFirebase(vendedorId: String) {
+        salesListener?.remove()
+        
+        val cal = Calendar.getInstance()
+        cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 0); cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+        val inicioHoy = cal.time
+
+        var query = FirebaseFirestore.getInstance().collection("ventas")
+            .whereGreaterThanOrEqualTo("fecha", inicioHoy)
+
+        if (vendedorId.isNotEmpty()) {
+            val userRef = FirebaseFirestore.getInstance().collection("users").document(vendedorId)
+            // Soporte para búsqueda híbrida (ID o Referencia)
+            // Nota: En SnapshotListener complejo a veces da error de índices, usamos la más simple
+            query = query.whereIn("vendedorId", listOf(vendedorId, userRef))
+        }
+
+        salesListener = query.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                Log.e("VentaRepo", "Error en listener de ventas: ${error.message}")
+                return@addSnapshotListener
+            }
+            if (snapshot != null) {
+                repositoryScope.launch {
+                    snapshot.documents.forEach { doc ->
+                        procesarDocumentoVenta(doc, FirebaseFirestore.getInstance(), vendedorId)
+                    }
+                }
+            }
+        }
+        Log.d("VentaRepo", "📡 Escuchando ventas en tiempo real (Vendedor: ${vendedorId.ifEmpty { "TODOS" }})")
+    }
+
+    fun stopEscuchaFirebase() {
+        salesListener?.remove()
+        salesListener = null
+    }
 
     suspend fun obtenerVentasPorPeriodo(vendedorId: String, inicio: Long, fin: Long): List<VentaEntity> =
         withContext(Dispatchers.IO) {
@@ -236,6 +282,13 @@ class VentaRepository(
     suspend fun sincronizarRuta90Dias(rutaId: String, almacenId: String) = withContext(Dispatchers.IO) {
         if (rutaId.isEmpty()) return@withContext
         
+        // Verificamos si ya sincronizamos esta ruta recientemente
+        val lastSync = rutasRecientes[rutaId] ?: 0L
+        if (System.currentTimeMillis() - lastSync < cacheTimeLimit) {
+            Log.d("VentaRepo", "⚡ Omitiendo sincronización de ruta $rutaId (Recientemente actualizada)")
+            return@withContext
+        }
+
         val firestore = FirebaseFirestore.getInstance()
         val noventaDiasAtras = Calendar.getInstance().apply {
             add(Calendar.DAY_OF_YEAR, -90)
@@ -268,6 +321,9 @@ class VentaRepository(
             docsVentas.forEach { doc ->
                 procesarDocumentoVenta(doc, firestore, doc.getString("vendedorId") ?: "")
             }
+            
+            // Marcamos como sincronizada
+            rutasRecientes[rutaId] = System.currentTimeMillis()
         } catch (e: Exception) {
             Log.e("VentaRepo", "❌ Error sincronizando ruta: ${e.message}")
         }
@@ -300,7 +356,9 @@ class VentaRepository(
                     
                     Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapAlmacen.size()} ventas para el almacén $almacenId")
                     snapAlmacen.documents.forEach { doc ->
-                        procesarDocumentoVenta(doc, firestore, doc.getString("vendedorId") ?: vendedorId)
+                        // 🔥 NO forzamos el vendedorId del usuario local si estamos bajando todo el almacén.
+                        // Dejamos que procesarDocumentoVenta lo extraiga del documento.
+                        procesarDocumentoVenta(doc, firestore, "") 
                     }
                 }
 
@@ -428,8 +486,16 @@ class VentaRepository(
                 else -> cRaw?.toString() ?: ""
             }
 
-            val vId = if (vendedorIdAsignado.isNotEmpty()) vendedorIdAsignado 
-                     else vIdFromRaw(doc.get("vendedorId") ?: doc.get("vendedorRef"))
+            // 🔥 ATRIBUCIÓN CORRECTA: Intentamos leer primero el vendedor real del documento.
+            // Solo si no existe (raro), usamos el ID que el sistema nos pasó como sugerencia.
+            // Soporte para: vendedorId (String), vendedorRef (Reference), vendedor (String)
+            val vIdDoc = vIdFromRaw(doc.get("vendedorId") ?: doc.get("vendedorRef") ?: doc.get("vendedor"))
+            val vId = if (vIdDoc.isNotEmpty()) vIdDoc else vendedorIdAsignado
+
+            if (vId.isEmpty()) {
+                Log.w("VentaRepo", "⚠️ Venta ${doc.id} sin vendedorId. Se omitirá para evitar atribución errónea.")
+                return
+            }
 
             val almacenIdVenta = doc.getString("almacenId") ?: doc.getString("almacenVendedorId") ?: ""
             val rutaIdVenta = doc.getString("rutaId") ?: ""
@@ -622,7 +688,24 @@ class VentaRepository(
     /**
      * Descarga y guarda en Room el historial de un cliente específico de los últimos 90 días.
      */
-    suspend fun descargarHistorialCliente90Dias(clienteId: String) = withContext(Dispatchers.IO) {
+    suspend fun descargarHistorialCliente90Dias(clienteId: String, rutaIdPadre: String? = null) = withContext(Dispatchers.IO) {
+        // 🔥 OPTIMIZACIÓN EMPRESARIAL:
+        // Si ya descargamos la ruta completa recientemente, las ventas de este cliente YA deberían estar en local.
+        // Solo procedemos si no tenemos ruta padre o si la ruta no ha sido sincronizada.
+        if (!rutaIdPadre.isNullOrEmpty()) {
+            val lastSync = rutasRecientes[rutaIdPadre] ?: 0L
+            if (System.currentTimeMillis() - lastSync < cacheTimeLimit) {
+                // Verificamos si al menos tenemos una venta en local para este cliente
+                val tieneVentas = withContext(Dispatchers.IO) { 
+                    ventaDao.obtenerTodoHistorialCliente(clienteId).isNotEmpty() 
+                }
+                if (tieneVentas) {
+                    Log.d("VentaRepo", "⚡ Omitiendo historial de cliente $clienteId (Ya cubierto por ruta $rutaIdPadre)")
+                    return@withContext
+                }
+            }
+        }
+
         val firestore = FirebaseFirestore.getInstance()
         val noventaDiasAtras = Calendar.getInstance().apply {
             add(Calendar.DAY_OF_YEAR, -90)

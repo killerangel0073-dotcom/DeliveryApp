@@ -121,7 +121,14 @@ class EditarClienteViewModel(
                     return@launch
                 }
 
-                // 2. Crear Entidad Actualizada
+                // 2. Determinar si la ruta base cambió para limpiar itinerarios previos
+                val itinerariosActualizados = if (rutaId != original.rutaId) {
+                    emptyList<String>()
+                } else {
+                    original.itinerarios
+                }
+
+                // 3. Crear Entidad Actualizada
                 val clienteActualizado = original.copy(
                     nombreNegocio = nombreNegocio,
                     nombreDueno = nombreDueno,
@@ -129,12 +136,13 @@ class EditarClienteViewModel(
                     correo = correo,
                     tipoExhibidor = tipoExhibidor,
                     rutaId = rutaId,
+                    itinerarios = itinerariosActualizados,
                     fotografiaUrl = currentState.imageFile?.absolutePath ?: original.fotografiaUrl,
                     syncStatus = false,
                     lastModified = System.currentTimeMillis()
                 )
 
-                // 3. Guardar Localmente
+                // 4. Guardar Localmente
                 withContext(Dispatchers.IO) {
                     repository.guardarLocal(clienteActualizado)
                 }

@@ -16,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.*
-import androidx.compose.material.ripple.rememberRipple
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -356,7 +355,7 @@ fun CardTicketRuta(ticket: TicketVenta, fmtFecha: SimpleDateFormat, fmtMoneda: N
             .clip(RoundedCornerShape(24.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = rememberRipple(bounded = true, color = DelisaRed.copy(alpha = 0.12f)),
+                indication = ripple(color = DelisaRed.copy(alpha = 0.12f)),
                 onClick = { onClick(ticket) }
             ), 
         shape = RoundedCornerShape(24.dp), 

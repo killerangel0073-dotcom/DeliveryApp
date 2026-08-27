@@ -26,6 +26,7 @@ data class UsuarioEntity(
     // --- NUEVOS CAMPOS PARA RUTA Y ALMACÉN (ya tenías estos) ---
     val ultimaRutaId: String? = null,
     val ultimaRutaNombre: String? = null,
+    val rutaEspejoId: String? = null,         // 🔥 Nuevo: De dónde toma los clientes (Comercial)
     val ultimoAlmacenId: String? = null,
     val ultimoAlmacenNombre: String? = null,
 
@@ -36,6 +37,9 @@ data class UsuarioEntity(
 
     // --- CONFIGURACIÓN DE VENTA DINÁMICA ---
     val perfilesVentaJson: String? = null,    // Perfiles de venta (JSON: Marca + Categorías)
+
+    // --- BLINDAJE DE IMÁGENES OFFLINE ---
+    val localPhotoPath: String? = null,       // Ruta física de la foto en el dispositivo
 
     // --- AUDITORÍA DE LICENCIA (IA VALIDATION) ---
     val licenciaFotoUrl: String? = null,

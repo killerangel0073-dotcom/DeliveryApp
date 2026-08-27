@@ -146,10 +146,22 @@ fun BreakdownPerfiles(
                 val item = breakdown[index]
                 val esFrituras = item.nombre.trim().equals("Frituras", ignoreCase = true)
                 
+                // 🔥 DISEÑO ADAPTATIVO: Ancho y alto dinámico según cantidad de perfiles
+                val cardWidth = when {
+                    breakdown.size == 1 -> if (compacto) 280.dp else 300.dp 
+                    breakdown.size == 2 -> if (compacto) 140.dp else 165.dp
+                    else -> if (compacto) 130.dp else (if (esFrituras) 170.dp else 145.dp)
+                }
+                
+                val cardHeight = when {
+                    breakdown.size == 1 -> if (compacto) 95.dp else 115.dp 
+                    else -> if (compacto) 85.dp else 105.dp
+                }
+
                 Card(
                     modifier = Modifier
-                        .width(if (esFrituras && !compacto) 170.dp else 145.dp)
-                        .height(if (compacto) 85.dp else 105.dp),
+                        .width(cardWidth)
+                        .height(cardHeight),
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = if (esFrituras && item.totalPiezas >= metaFrituras) DelisaGreen.copy(alpha = 0.05f) else MaterialTheme.colorScheme.surface
@@ -176,7 +188,11 @@ fun BreakdownPerfiles(
                         
                         Text(
                             text = formato.format(item.total),
-                            fontSize = if (compacto) 13.sp else 15.sp,
+                            fontSize = when {
+                                compacto -> 13.sp
+                                breakdown.size == 1 -> 20.sp // Más grande para el Hero
+                                else -> 15.sp
+                            },
                             fontWeight = FontWeight.Black,
                             color = if (item.total > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
                         )
@@ -189,7 +205,7 @@ fun BreakdownPerfiles(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = "${item.totalPiezas}",
-                                        fontSize = 14.sp,
+                                        fontSize = if (breakdown.size == 1) 18.sp else 14.sp,
                                         fontWeight = FontWeight.Black,
                                         color = if (item.totalPiezas >= metaFrituras) DelisaGreenDark else DelisaRed
                                     )

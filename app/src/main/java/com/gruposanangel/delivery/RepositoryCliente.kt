@@ -3,6 +3,7 @@ package com.gruposanangel.delivery.data
 import android.content.Context
 import android.util.Log
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.GeoPoint
@@ -10,6 +11,9 @@ import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.util.Date
@@ -22,6 +26,10 @@ class RepositoryCliente(private val dao: ClienteDao) {
 
     private var listenerRegistration: ListenerRegistration? = null
     private val TAG = "ClienteRepository"
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _isListenerActive = MutableStateFlow(false)
+    val isListenerActive: StateFlow<Boolean> = _isListenerActive.asStateFlow()
 
     // Job para controlar las corrutinas del SnapshotListener y evitar fugas o saturación
 
@@ -50,40 +58,80 @@ class RepositoryCliente(private val dao: ClienteDao) {
 
     /**
      * 🔥 Descarga de clientes filtrada por Ruta para Vendedores o masiva para Admin.
+     * Implementa sincronización incremental para ahorrar datos y tiempo.
      */
-    suspend fun descargarClientesFirebase(context: Context) {
+    suspend fun descargarClientesFirebase(context: Context, forceFullSync: Boolean = false): Int {
         try {
-            val usuarioActual = auth.currentUser?.uid ?: return
+            val usuarioActual = auth.currentUser?.uid ?: return 0
             val userDoc = firestore.collection("users").document(usuarioActual).get().await()
             val puesto = userDoc.getString("puestoTrabajo") ?: ""
             val esAdmin = puesto in listOf("CEO", "Gerente General")
             
-            // Obtener nombre de la ruta asignada
+            // SharedPreferences para persistir el punto de control de sincronización
+            val prefs = context.getSharedPreferences("sync_prefs", Context.MODE_PRIVATE)
+            val lastSyncKey = "last_client_sync_${usuarioActual}"
+            val lastSyncTime = if (forceFullSync) 0L else prefs.getLong(lastSyncKey, 0L)
+
+            // Obtener nombre de la ruta asignada y ruta espejo
             val rutaRef = userDoc.getDocumentReference("rutaAsignada")
-            val nombreRuta = if (rutaRef != null) {
-                rutaRef.get().await().getString("nombre")
+            var nombreRuta: String? = null
+            var rutaEspejo: String? = null
+            
+            if (rutaRef != null) {
+                val rutaSnap = rutaRef.get().await()
+                nombreRuta = rutaSnap.getString("nombre")
+                rutaEspejo = rutaSnap.getString("rutaClientesId")
             } else {
-                userDoc.getString("ultimoAlmacenNombre")
+                nombreRuta = userDoc.getString("ultimoAlmacenNombre")
             }
 
-            Log.d(TAG, "Iniciando descarga de clientes. Rol: $puesto. Ruta: $nombreRuta")
+            Log.d(TAG, "Iniciando descarga incremental (${if(forceFullSync) "FULL" else "INC"}). Rol: $puesto. Ruta: $nombreRuta")
 
             // 1. Petición Filtrada
             var query = firestore.collection("clientes") as com.google.firebase.firestore.Query
             
+            // 🔥 FILTRO INCREMENTAL: Solo traer lo que cambió desde la última vez
+            if (lastSyncTime > 0) {
+                query = query.whereGreaterThan("lastModified", lastSyncTime)
+            }
+
             if (!esAdmin && !nombreRuta.isNullOrEmpty()) {
-                // Si es vendedor, solo bajar su ruta
-                query = query.whereEqualTo("rutaId", nombreRuta)
+                val filtros = mutableListOf<com.google.firebase.firestore.Filter>()
+                
+                // Filtro por ruta base
+                filtros.add(com.google.firebase.firestore.Filter.equalTo("rutaId", nombreRuta))
+                
+                // Filtro por ruta espejo (si existe)
+                if (!rutaEspejo.isNullOrEmpty() && rutaEspejo != nombreRuta) {
+                    filtros.add(com.google.firebase.firestore.Filter.equalTo("rutaId", rutaEspejo))
+                }
+
+                // Filtro por itinerarios (Plan del día)
+                val rutaLimpia = (rutaEspejo ?: nombreRuta).replace(" ", "")
+                val posiblesItinerarios = mutableListOf<String>()
+                val dias = listOf("Lun", "Mar", "Mie", "Jue", "Vie", "Sab")
+                val ciclos = listOf("Par", "Non", "Todas")
+                
+                dias.forEach { d ->
+                    ciclos.forEach { c ->
+                        posiblesItinerarios.add("${rutaLimpia}_${d}_${c}")
+                    }
+                }
+                filtros.add(com.google.firebase.firestore.Filter.arrayContainsAny("itinerarios", posiblesItinerarios))
+
+                query = query.where(com.google.firebase.firestore.Filter.or(*filtros.toTypedArray()))
             }
 
             val snapshot = query.get().await()
 
             if (snapshot.isEmpty) {
-                Log.d(TAG, "No hay clientes en Firestore para esta ruta.")
-                return
+                Log.d(TAG, "No hay cambios nuevos en Firestore.")
+                // Actualizamos el reloj de sincronización aunque no haya cambios
+                prefs.edit().putLong(lastSyncKey, System.currentTimeMillis()).apply()
+                return 0
             }
 
-            // 2. Obtener mapa de clientes locales
+            // 2. Obtener mapa de clientes locales para comparar
             val localMap = dao.getAllClientes().associateBy { it.id }
 
             // 3. Procesar documentos
@@ -94,9 +142,9 @@ class RepositoryCliente(private val dao: ClienteDao) {
                         val remoteLastModified = doc.getLong("lastModified") ?: 0L
                         val local = localMap[id]
 
-                        if (local != null) {
-                            if (!local.syncStatus) return@async null 
-                            if (remoteLastModified <= local.lastModified) return@async null
+                        // 🛡️ Si ya lo tenemos y no es más nuevo, lo saltamos (A menos que sea FULL SYNC)
+                        if (!forceFullSync && local != null && local.syncStatus && remoteLastModified <= local.lastModified) {
+                            return@async null
                         }
 
                         ClienteEntity(
@@ -119,7 +167,8 @@ class RepositoryCliente(private val dao: ClienteDao) {
                                 is String -> r
                                 is com.google.firebase.firestore.DocumentReference -> r.id
                                 else -> null
-                            }
+                            },
+                            itinerarios = doc.get("itinerarios") as? List<String>
                         )
                     }
                 }.awaitAll().filterNotNull()
@@ -127,15 +176,22 @@ class RepositoryCliente(private val dao: ClienteDao) {
 
             if (clientesParaGuardar.isNotEmpty()) {
                 dao.insertAll(clientesParaGuardar)
-                Log.d(TAG, "Sync exitosa: ${clientesParaGuardar.size} clientes guardados.")
+                Log.d(TAG, "Sync incremental exitosa: ${clientesParaGuardar.size} clientes actualizados.")
                 
-                // 🔥 DESCARGA DE FOTOS EN SEGUNDO PLANO (Quirúrgico)
+                // Descarga de fotos solo para los modificados
                 CoroutineScope(Dispatchers.IO).launch {
                     procesarDescargaFotos(context, clientesParaGuardar)
                 }
             }
+            
+            // Guardar el nuevo punto de control (el timestamp más alto de lo que bajamos o el actual)
+            val maxRemoteTime = snapshot.documents.maxOfOrNull { it.getLong("lastModified") ?: 0L } ?: System.currentTimeMillis()
+            prefs.edit().putLong(lastSyncKey, maxRemoteTime).apply()
+            
+            return clientesParaGuardar.size
         } catch (e: Exception) {
-            Log.e(TAG, "Error en descarga de clientes", e)
+            Log.e(TAG, "Error en descarga incremental", e)
+            return -1
         }
     }
 
@@ -211,6 +267,7 @@ class RepositoryCliente(private val dao: ClienteDao) {
                     "activo" to cliente.activo,
                     "valorCliente" to cliente.valorCliente,
                     "rutaId" to cliente.rutaId,
+                    "itinerarios" to (cliente.itinerarios ?: emptyList<String>()),
                     "lastModified" to timeToSync
                 )
 
@@ -221,7 +278,7 @@ class RepositoryCliente(private val dao: ClienteDao) {
                 // 3) Subir datos a Firestore (Operación crítica)
                 firestore.collection("clientes")
                     .document(cliente.id)
-                    .update(data)
+                    .set(data, SetOptions.merge())
                     .await()
 
                 Log.d(TAG, "✅ Cliente sincronizado en la Nube: ${cliente.id} con Ruta: ${cliente.rutaId}")
@@ -254,45 +311,84 @@ class RepositoryCliente(private val dao: ClienteDao) {
     fun escucharCambiosFirebase(context: Context) {
         listenerRegistration?.remove()
 
-        CoroutineScope(Dispatchers.IO).launch {
+        repositoryScope.launch {
             try {
                 val usuarioActual = auth.currentUser?.uid ?: return@launch
                 val userDoc = firestore.collection("users").document(usuarioActual).get().await()
                 val puesto = userDoc.getString("puestoTrabajo") ?: ""
-                val esAdmin = puesto in listOf("CEO", "Gerente General")
+                val esAdmin = puesto in listOf("CEO", "Gerente General", "Supervisor", "Administración")
                 
                 val rutaRef = userDoc.getDocumentReference("rutaAsignada")
-                val nombreRuta = if (rutaRef != null) {
-                    rutaRef.get().await().getString("nombre")
+                var nombreRuta: String? = null
+                var rutaEspejo: String? = null
+                
+                if (rutaRef != null) {
+                    val rutaSnap = rutaRef.get().await()
+                    nombreRuta = rutaSnap.getString("nombre")
+                    rutaEspejo = rutaSnap.getString("rutaClientesId")
                 } else {
-                    userDoc.getString("ultimoAlmacenNombre")
+                    nombreRuta = userDoc.getString("ultimoAlmacenNombre")
                 }
+
+                Log.d(TAG, "📡 Iniciando Listener de Clientes. Ruta: $nombreRuta, EsAdmin: $esAdmin")
 
                 var query = firestore.collection("clientes") as com.google.firebase.firestore.Query
                 if (!esAdmin && !nombreRuta.isNullOrEmpty()) {
-                    query = query.whereEqualTo("rutaId", nombreRuta)
+                    val filtros = mutableListOf<com.google.firebase.firestore.Filter>()
+                    
+                    filtros.add(com.google.firebase.firestore.Filter.equalTo("rutaId", nombreRuta))
+                    if (!rutaEspejo.isNullOrEmpty() && rutaEspejo != nombreRuta) {
+                        filtros.add(com.google.firebase.firestore.Filter.equalTo("rutaId", rutaEspejo))
+                    }
+
+                    val rutaLimpia = (rutaEspejo ?: nombreRuta).replace(" ", "")
+                    val posiblesItinerarios = mutableListOf<String>()
+                    val dias = listOf("Lun", "Mar", "Mie", "Jue", "Vie", "Sab")
+                    val ciclos = listOf("Par", "Non", "Todas")
+                    
+                    dias.forEach { d ->
+                        ciclos.forEach { c ->
+                            posiblesItinerarios.add("${rutaLimpia}_${d}_${c}")
+                        }
+                    }
+
+                    filtros.add(com.google.firebase.firestore.Filter.arrayContainsAny("itinerarios", posiblesItinerarios))
+                    
+                    query = query.where(com.google.firebase.firestore.Filter.or(*filtros.toTypedArray()))
                 }
 
                 listenerRegistration = query.addSnapshotListener { snapshot, error ->
-                    if (error != null) return@addSnapshotListener
-                    if (snapshot == null) return@addSnapshotListener
+                    if (error != null) {
+                        Log.e(TAG, "❌ Error en SnapshotListener de Clientes: ${error.message}")
+                        _isListenerActive.value = false
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) {
+                        _isListenerActive.value = false
+                        return@addSnapshotListener
+                    }
 
-                    CoroutineScope(Dispatchers.IO).launch {
+                    _isListenerActive.value = true
+                    Log.d(TAG, "🔔 Evento Firestore: ${snapshot.size()} clientes recibidos.")
+
+                    repositoryScope.launch {
                         val remoteDocuments = snapshot.documents
                         val localClientes = dao.getAllClientes()
-                        val localMap = localClientes.associateBy { it.id }
                         val remoteIds = remoteDocuments.map { it.id }.toSet()
 
                         // 1. Eliminar locales que ya no corresponden a mi ruta o borrados en nube
-                        localClientes.filter { it.syncStatus && !remoteIds.contains(it.id) }.forEach {
-                            dao.deleteById(it.id)
+                        // Solo eliminamos si estamos seguros de que el snapshot es el total filtrado
+                        if (!snapshot.metadata.hasPendingWrites()) {
+                            localClientes.filter { it.syncStatus && !remoteIds.contains(it.id) }.forEach {
+                                dao.deleteById(it.id)
+                                Log.d(TAG, "🗑️ Cliente eliminado por des-asignación o borrado: ${it.nombreNegocio}")
+                            }
                         }
 
                         // 2. Procesar documentos remotos
                         remoteDocuments.forEach { doc ->
                             val id = doc.id
                             val remoteLastModified = doc.getLong("lastModified") ?: 0L
-                            val local = localMap[id]
 
                             val remoteEntity = ClienteEntity(
                                 id = id,
@@ -303,7 +399,7 @@ class RepositoryCliente(private val dao: ClienteDao) {
                                 tipoExhibidor = doc.getString("tipoExhibidor") ?: "",
                                 ubicacionLat = doc.getGeoPoint("ubicacion")?.latitude ?: 0.0,
                                 ubicacionLon = doc.getGeoPoint("ubicacion")?.longitude ?: 0.0,
-                                fotografiaUrl = doc.getString("FotografiaCliente"),
+                                fotografiaUrl = doc.getString("FotografiaCliente") ?: doc.getString("fotografiaUrl"),
                                 activo = doc.getBoolean("activo") ?: true,
                                 valorCliente = doc.getString("valorCliente") ?: "medio",
                                 fechaDeCreacion = doc.getTimestamp("fechaDeCreacion")?.toDate()?.time ?: System.currentTimeMillis(),
@@ -314,15 +410,20 @@ class RepositoryCliente(private val dao: ClienteDao) {
                                     is String -> r
                                     is com.google.firebase.firestore.DocumentReference -> r.id
                                     else -> null
-                                }
+                                },
+                                itinerarios = doc.get("itinerarios") as? List<String>
                             )
 
-                            if (local == null || (local.syncStatus && remoteLastModified > local.lastModified)) {
-                                dao.insert(remoteEntity)
-                                // 🔥 Si es nuevo o cambió, descargar foto
-                                if (!remoteEntity.fotografiaUrl.isNullOrBlank()) {
-                                    procesarDescargaFotos(context, listOf(remoteEntity))
-                                }
+                            // ⚡ REACTIVIDAD TOTAL: 
+                            // Si el documento está en el snapshot, lo actualizamos en Room.
+                            // Esto garantiza que cualquier cambio (nombre, imagen, etc) se refleje.
+                            dao.insert(remoteEntity)
+                            
+                            // 🔥 GESTIÓN DE FOTO:
+                            // Si tiene URL remota, intentamos descargarla si cambió.
+                            if (!remoteEntity.fotografiaUrl.isNullOrBlank()) {
+                                // La lógica de si descargar o no se delega a procesarDescargaFotos
+                                procesarDescargaFotos(context, listOf(remoteEntity))
                             }
                         }
                     }
@@ -343,21 +444,26 @@ class RepositoryCliente(private val dao: ClienteDao) {
             val photosDir = File(context.filesDir, "clientes_photos")
             if (!photosDir.exists()) photosDir.mkdirs()
 
-            val file = File(photosDir, "cliente_$clienteId.jpg")
+            // 🔥 Usamos un hash de la URL para detectar cambios en la imagen
+            // aunque el clienteId sea el mismo.
+            val urlHash = url.hashCode().toString()
+            val fileName = "cliente_${clienteId}_$urlHash.jpg"
+            val file = File(photosDir, fileName)
 
-            // ✅ Si ya existe, NO volver a descargar
+            // ✅ Si ya existe exactamente esta versión, NO volver a descargar
             if (file.exists()) {
-                Log.d("RepoCliente", "Foto ya existe: ${file.absolutePath}")
                 return file.absolutePath
             }
 
+            // 🧹 Borrar versiones anteriores de este mismo cliente para no saturar disco
+            photosDir.listFiles { _, name -> name.startsWith("cliente_$clienteId") }?.forEach { it.delete() }
+
             // 🛡️ ESTRATEGIA SEGURA: Descargar directamente a un archivo (getFile)
-            // Esto evita cargar los bytes en la memoria RAM (evita OutOfMemoryError)
             storage.getReferenceFromUrl(url)
                 .getFile(file)
                 .await()
 
-            Log.d("RepoCliente", "Foto descargada exitosamente a: ${file.absolutePath}")
+            Log.d("RepoCliente", "✅ Nueva foto descargada para: $clienteId")
             file.absolutePath
         } catch (e: Exception) {
             Log.e("RepoCliente", "Error descargando foto", e)

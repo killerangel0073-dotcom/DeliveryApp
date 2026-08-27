@@ -1061,7 +1061,7 @@ fun UserSelectorCard(nombre: String, subtitulo: String, photoUrl: String? = null
             )
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material.ripple.rememberRipple(bounded = true, color = DelisaRed.copy(alpha = 0.1f)),
+                indication = ripple(color = DelisaRed.copy(alpha = 0.1f)),
                 onClick = onClick
             ),
         shape = RoundedCornerShape(24.dp),
