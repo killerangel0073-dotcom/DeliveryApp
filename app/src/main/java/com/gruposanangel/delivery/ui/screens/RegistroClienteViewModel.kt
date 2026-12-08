@@ -13,8 +13,15 @@ import android.util.Log
 import android.util.Patterns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import com.google.firebase.auth.FirebaseAuth
+import com.gruposanangel.delivery.SegundoPlano.SincronizarClientesWorker
 import com.gruposanangel.delivery.data.ClienteEntity
 import com.gruposanangel.delivery.data.RepositoryCliente
 import com.gruposanangel.delivery.utilidades.GoogleServicesUtils
@@ -53,6 +60,22 @@ class RegistroClienteViewModel(
 
     private val _uiState = MutableStateFlow(RegistroUiState())
     val uiState: StateFlow<RegistroUiState> = _uiState.asStateFlow()
+    private var savePhotoJob: Job? = null
+
+    fun onPhotoCaptured(context: Context, bitmap: Bitmap) {
+        val file = createImageFile(context)
+        _uiState.update { it.copy(imageFile = file, imageBitmap = bitmap) }
+        savePhotoJob?.cancel()
+        savePhotoJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                FileOutputStream(file).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                }
+            } catch (e: Exception) {
+                Log.e("RegistroClienteVM", "Error guardando foto", e)
+            }
+        }
+    }
 
     fun onImageSelected(file: File, bitmap: Bitmap) {
         _uiState.update { it.copy(imageFile = file, imageBitmap = bitmap) }
@@ -137,10 +160,23 @@ class RegistroClienteViewModel(
         val currentState = _uiState.value
         if (currentState.status is RegistroUiStatus.Loading) return
 
+        val appContext = context.applicationContext
+
         viewModelScope.launch {
             _uiState.update { it.copy(status = RegistroUiStatus.Loading) }
 
             try {
+                // 0. Esperar a que termine la compresión de la foto si aún está en curso
+                savePhotoJob?.join()
+                val imageFile = currentState.imageFile
+                if (imageFile != null && (!imageFile.exists() || imageFile.length() == 0L) && currentState.imageBitmap != null) {
+                    withContext(Dispatchers.IO) {
+                        FileOutputStream(imageFile).use { out ->
+                            currentState.imageBitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                        }
+                    }
+                }
+
                 // 1. Validaciones
                 val error = validarCampos(nombreNegocio, nombreDueno, telefono, correo, tipoExhibidor, currentState)
                 if (error != null) {
@@ -153,13 +189,24 @@ class RegistroClienteViewModel(
                 val nombreDuenoFormateado = toTitleCase(nombreDueno)
 
                 // 2. Obtener ubicación precisa final
-                val finalLocation = getPreciseLocationFinal(context)
+                val finalLocation = getPreciseLocationFinal(appContext)
                 val lat = finalLocation?.latitude ?: currentState.latitud ?: 19.4895
                 val lon = finalLocation?.longitude ?: currentState.longitud ?: -96.8289
 
-                // 🔥 OBTENER RUTA DEL VENDEDOR ACTUAL
-                val usuarioActual = usuarioRepo.obtenerUsuarioActual()
-                val idDeRuta = usuarioActual?.ultimaRutaId ?: usuarioActual?.ultimoAlmacenNombre ?: "Ruta General"
+                // 🔥 OBTENER RUTA Y UID DEL VENDEDOR ACTUAL (con respaldo si Room aún no tenía perfil)
+                val uidFirebase = FirebaseAuth.getInstance().currentUser?.uid
+                var usuarioActual = withContext(Dispatchers.IO) { usuarioRepo.obtenerUsuarioActual() }
+                if (usuarioActual == null && !uidFirebase.isNullOrBlank()) {
+                    try {
+                        withContext(Dispatchers.IO) { usuarioRepo.syncUsuario(appContext, uidFirebase) }
+                        usuarioActual = withContext(Dispatchers.IO) { usuarioRepo.obtenerUsuarioActual() }
+                    } catch (_: Exception) {}
+                }
+
+                val idDeRuta = usuarioActual?.rutaEspejoId?.takeIf { it.isNotBlank() }
+                    ?: usuarioActual?.ultimaRutaId?.takeIf { it.isNotBlank() }
+                    ?: usuarioActual?.ultimoAlmacenNombre?.takeIf { it.isNotBlank() }
+                    ?: "Ruta General"
 
                 // 3. Crear Entidad
                 val clienteId = UUID.randomUUID().toString()
@@ -167,17 +214,17 @@ class RegistroClienteViewModel(
                     id = clienteId,
                     nombreNegocio = nombreNegocioFormateado,
                     nombreDueno = nombreDuenoFormateado,
-                    telefono = telefono,
-                    correo = correo,
+                    telefono = telefono.trim(),
+                    correo = correo.trim(),
                     tipoExhibidor = tipoExhibidor,
                     ubicacionLat = lat,
                     ubicacionLon = lon,
-                    fotografiaUrl = currentState.imageFile?.absolutePath ?: "",
+                    fotografiaUrl = imageFile?.absolutePath ?: "",
                     activo = true,
                     valorCliente = "medio",
                     fechaDeCreacion = System.currentTimeMillis(),
                     syncStatus = false,
-                    ownerUid = usuarioActual?.uid ?: "",
+                    ownerUid = usuarioActual?.uid ?: uidFirebase ?: "",
                     rutaId = idDeRuta // 🔥 SE ASIGNA LA RUTA AQUÍ
                 )
 
@@ -186,13 +233,24 @@ class RegistroClienteViewModel(
                     repository.guardarLocal(cliente)
                 }
 
-                // 5. Lanzar sincronización en background
-                viewModelScope.launch(Dispatchers.IO) {
-                    try {
-                        repository.sincronizarConFirebase(context)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
+                // 5. Lanzar sincronización en scope del repositorio (NO se cancela al navegar fuera de esta pantalla)
+                //    y respaldar con WorkManager por si el dispositivo está sin conexión en este momento.
+                repository.lanzarSincronizacionEnSegundoPlano(appContext)
+                try {
+                    val constraints = Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                    val syncInmediato = OneTimeWorkRequestBuilder<SincronizarClientesWorker>()
+                        .setConstraints(constraints)
+                        .addTag("SyncClienteInmediato")
+                        .build()
+                    WorkManager.getInstance(appContext).enqueueUniqueWork(
+                        "SyncClienteInmediato",
+                        ExistingWorkPolicy.REPLACE,
+                        syncInmediato
+                    )
+                } catch (e: Exception) {
+                    Log.w("RegistroClienteVM", "No se pudo encolar WorkManager inmediato", e)
                 }
 
                 _uiState.update { it.copy(status = RegistroUiStatus.Success(clienteId)) }

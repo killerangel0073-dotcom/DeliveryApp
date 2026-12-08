@@ -19,6 +19,9 @@ const { onProductoUpdated } = require('./syncProductoNombre');
 const { actualizarValorClientes } = require('./actualizarValorClientes');
 const { notificarNuevoCliente } = require('./notificarNuevoCliente');
 const { notificarReporteArqueo, notificarReporteLiquidacion } = require('./notificarReportes');
+const { generarResumenAuditoriaIa } = require('./generarResumenAuditoriaIa');
+const { recalcularMetasInteligentes, programarMetasInteligentes } = require('./metasInteligentes');
+const { generarSugerenciaCarga } = require('./sugerenciaCarga');
 
 // EXPORTACIONES OFICIALES
 exports.registrarVenta = registrarVenta;
@@ -35,3 +38,7 @@ exports.actualizarValorClientes = actualizarValorClientes;
 exports.notificarNuevoCliente = notificarNuevoCliente;
 exports.notificarReporteArqueo = notificarReporteArqueo;
 exports.notificarReporteLiquidacion = notificarReporteLiquidacion;
+exports.generarResumenAuditoriaIa = generarResumenAuditoriaIa;
+exports.recalcularMetasInteligentes = recalcularMetasInteligentes;
+exports.programarMetasInteligentes = programarMetasInteligentes;
+exports.generarSugerenciaCarga = generarSugerenciaCarga;

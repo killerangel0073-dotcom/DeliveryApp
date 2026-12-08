@@ -2,12 +2,15 @@ package com.gruposanangel.delivery.ui.screens
 
 import android.widget.Toast
 import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -18,12 +21,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -119,13 +126,30 @@ fun PantallaDetalleCargaContent(
     val esCancelada = uiState.carga?.estado == "CANCELADA"
     val esEmergencia = uiState.carga?.id?.startsWith("EMERGENCY_") == true
 
-    val autorizadaParaAceptar = remember(uiState.puestoTrabajo, uiState.origen) {
+    val autorizadaParaAceptar = remember(
+        uiState.puestoTrabajo,
+        uiState.origen,
+        uiState.destinoAlmacen,
+        uiState.miAlmacenId,
+        uiState.miAlmacenNombre,
+        uiState.misAlmacenes
+    ) {
         val puesto = uiState.puestoTrabajo?.trim()?.uppercase() ?: ""
-        val esAdmin = puesto == "CEO" || puesto == "GERENTE GENERAL" || puesto == "SUPERVISOR" || puesto == "ADMINISTRADOR"
+        val esSupervisor = puesto.contains("SUPERVISOR")
+        val esAdmin = puesto == "CEO" || puesto == "GERENTE GENERAL" || esSupervisor || puesto == "ADMINISTRADOR" || puesto == "ADMINISTRACIÓN"
         val esCompra = uiState.origen == "Compra Producto"
 
         if (esCompra) {
             esAdmin // Solo admins aceptan compras
+        } else if (esSupervisor) {
+            val destino = uiState.destinoAlmacen?.trim()
+            val miAlmId = uiState.miAlmacenId?.trim()
+            val miAlmNom = uiState.miAlmacenNombre?.trim()
+            !destino.isNullOrEmpty() && (
+                destino.equals(miAlmId, ignoreCase = true) ||
+                destino.equals(miAlmNom, ignoreCase = true) ||
+                uiState.misAlmacenes.any { it.trim().equals(destino, ignoreCase = true) }
+            )
         } else {
             // Cargas normales: Solo vendedores/repartidores
             puesto.contains("VENDEDOR") || puesto.contains("REPARTIDOR") || puesto.isEmpty()
@@ -137,6 +161,17 @@ fun PantallaDetalleCargaContent(
         uiState.puestoTrabajo?.contains("CEO", ignoreCase = true) == true || 
         uiState.puestoTrabajo?.contains("Gerente", ignoreCase = true) == true -> "LOS DIRECTIVOS NO PUEDEN SUMAR STOCK A VENDEDORES"
         uiState.puestoTrabajo?.contains("Almacenista", ignoreCase = true) == true -> "EL ALMACENISTA NO PUEDE ACEPTAR SU PROPIA CARGA"
+        uiState.puestoTrabajo?.contains("Supervisor", ignoreCase = true) == true -> {
+            val asignados = (uiState.misAlmacenes + listOfNotNull(uiState.miAlmacenNombre, uiState.miAlmacenId))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (asignados.isEmpty()) {
+                "TU USUARIO NO TIENE ALMACÉN ASIGNADO PARA ACEPTAR CARGAS (DESTINO: ${uiState.destinoAlmacen ?: "SIN DESTINO"})"
+            } else {
+                "CARGA PARA '${uiState.destinoAlmacen ?: "?"}' — TU ALMACÉN ASIGNADO ES ${asignados.joinToString(", ")}"
+            }
+        }
         else -> "SOLO EL VENDEDOR ASIGNADO PUEDE ACEPTAR ESTA CARGA"
     }
 
@@ -174,17 +209,38 @@ fun PantallaDetalleCargaContent(
             Spacer(Modifier.height(2.dp))
 
             // 🔥 TRANSICIÓN FLUIDA ENTRE SKELETON Y CONTENIDO
-            Crossfade(targetState = uiState.isLoading, label = "mainContentTransition") { isLoading ->
+            val haptic = LocalHapticFeedback.current
+            Crossfade(targetState = uiState.isLoading, animationSpec = tween(260), label = "mainContentTransition") { isLoading ->
                 if (isLoading) {
                     DetalleCargaSkeleton()
                 } else {
+                    var headerVisible by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) { headerVisible = true }
+                    val headerAlpha by animateFloatAsState(if (headerVisible) 1f else 0f, tween(240), label = "headerAlpha")
+                    val headerOffset by animateFloatAsState(if (headerVisible) 0f else -18f, spring(0.8f, Spring.StiffnessMediumLow), label = "headerOffset")
+
+                    val totalPiezasAnim by animateIntAsState(
+                        targetValue = totalCantidad,
+                        animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing),
+                        label = "totalPiezasOdometer"
+                    )
+                    val totalValorAnim by animateFloatAsState(
+                        targetValue = totalValor.toFloat(),
+                        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+                        label = "totalValorOdometer"
+                    )
+
                     Column(Modifier.fillMaxSize()) {
                         // Header Informativo Premium
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp)
-                                .shadow(3.dp, RoundedCornerShape(24.dp)),
+                                .graphicsLayer {
+                                    alpha = headerAlpha
+                                    translationY = headerOffset
+                                }
+                                .shadow(4.dp, RoundedCornerShape(24.dp)),
                             shape = RoundedCornerShape(24.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         ) {
@@ -266,20 +322,40 @@ fun PantallaDetalleCargaContent(
                             modifier = Modifier.weight(1f), 
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                         ) {
+                            var runningIndex = 0
                             productosPorCategoria.forEach { (categoria, productos) ->
                                 item(key = "header_$categoria") {
                                     CategoryHeader(categoria)
                                 }
-                                items(productos, key = { it.id }) { producto ->
+                                itemsIndexed(productos, key = { _, p -> p.id }) { localIdx, producto ->
+                                    val idx = runningIndex + localIdx
+                                    var itemVisible by remember(producto.id) { mutableStateOf(false) }
+                                    LaunchedEffect(producto.id) { itemVisible = true }
+                                    val delayMs = (idx * 22).coerceAtMost(180)
+                                    val itemAlpha by animateFloatAsState(
+                                        targetValue = if (itemVisible) 1f else 0f,
+                                        animationSpec = tween(200, delayMillis = delayMs, easing = FastOutSlowInEasing),
+                                        label = "prodCargaAlpha"
+                                    )
+                                    val itemOffset by animateFloatAsState(
+                                        targetValue = if (itemVisible) 0f else 18f,
+                                        animationSpec = tween(200, delayMillis = delayMs, easing = FastOutSlowInEasing),
+                                        label = "prodCargaOffset"
+                                    )
+
                                     val totalProducto = producto.cantidad * producto.precio
                                     Card(
-                                        shape = RoundedCornerShape(20.dp), 
+                                        shape = RoundedCornerShape(22.dp), 
                                         colors = CardDefaults.cardColors(
                                             containerColor = MaterialTheme.colorScheme.surface,
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .shadow(2.dp, RoundedCornerShape(20.dp))
+                                            .graphicsLayer {
+                                                alpha = itemAlpha
+                                                translationY = itemOffset
+                                            }
+                                            .shadow(4.dp, RoundedCornerShape(22.dp))
                                     ) {
                                         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Box(Modifier.size(65.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
@@ -302,10 +378,22 @@ fun PantallaDetalleCargaContent(
                                     }
                                     Spacer(Modifier.height(12.dp))
                                 }
+                                runningIndex += productos.size
                             }
                         }
 
-                        // 🔹 FOOTER DE TOTALES CON BOTÓN DE ACCIÓN
+                        // 🔹 FOOTER DE TOTALES CON BOTÓN DE ACCIÓN Y SHEEN
+                        val sheenTransition = rememberInfiniteTransition(label = "cargaFooterSheen")
+                        val sheenProgress by sheenTransition.animateFloat(
+                            initialValue = -0.4f,
+                            targetValue = 1.6f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 2800, delayMillis = 2200, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "sheenProg"
+                        )
+
                         Card(
                             modifier = Modifier.fillMaxWidth(), 
                             shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp), 
@@ -315,30 +403,55 @@ fun PantallaDetalleCargaContent(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(Brush.verticalGradient(listOf(DelisaRed, DelisaRedDark)))
+                                    .drawWithContent {
+                                        drawContent()
+                                        if (sheenProgress in -0.2f..1.4f) {
+                                            val xStart = size.width * sheenProgress
+                                            drawRect(
+                                                brush = Brush.linearGradient(
+                                                    colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.14f), Color.Transparent),
+                                                    start = Offset(xStart - 120f, 0f),
+                                                    end = Offset(xStart + 120f, size.height)
+                                                )
+                                            )
+                                        }
+                                    }
                                     .padding(24.dp)
                             ) {
                                 Column {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Column { 
                                             Text("TOTAL PIEZAS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.7f))
-                                            Text("$totalCantidad", fontSize = 22.sp, fontWeight = FontWeight.Black, color = Color.White) 
+                                            Text("$totalPiezasAnim", fontSize = 22.sp, fontWeight = FontWeight.Black, color = Color.White) 
                                         }
                                         Column(horizontalAlignment = Alignment.End) { 
                                             Text("VALOR TOTAL", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.7f))
-                                            Text(formatoMoneda.format(totalValor), fontSize = 26.sp, fontWeight = FontWeight.Black, color = Color.White) 
+                                            Text(formatoMoneda.format(totalValorAnim.toDouble()), fontSize = 26.sp, fontWeight = FontWeight.Black, color = Color.White) 
                                         }
                                     }
                                     
                                     if (uiState.carga?.aceptada == false && !esCancelada) {
                                         Spacer(Modifier.height(20.dp))
                                         if (autorizadaParaAceptar) {
+                                            val btnInteraction = remember { MutableInteractionSource() }
+                                            val btnPressed by btnInteraction.collectIsPressedAsState()
+                                            val btnScale by animateFloatAsState(
+                                                targetValue = if (btnPressed) 0.96f else 1f,
+                                                animationSpec = spring(0.6f, Spring.StiffnessMedium),
+                                                label = "aceptarBtnScale"
+                                            )
                                             CompositionLocalProvider(LocalAbsoluteTonalElevation provides 0.dp) {
                                                 Button(
-                                                    onClick = { mostrarDialog = true },
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        mostrarDialog = true
+                                                    },
+                                                    interactionSource = btnInteraction,
                                                     enabled = !uiState.isLoading,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .height(56.dp)
+                                                        .graphicsLayer { scaleX = btnScale; scaleY = btnScale }
                                                         .shadow(if (uiState.isLoading) 0.dp else 4.dp, RoundedCornerShape(16.dp)),
                                                     shape = RoundedCornerShape(16.dp),
                                                     colors = ButtonDefaults.buttonColors(
@@ -428,18 +541,35 @@ fun PantallaDetalleCargaContent(
 
 @Composable
 fun DetalleCargaSkeleton() {
+    val infiniteTransition = rememberInfiniteTransition(label = "detalleCargaShimmer")
+    val shimmerX by infiniteTransition.animateFloat(
+        initialValue = -300f,
+        targetValue = 1100f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmerX"
+    )
+    val baseColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+    val highlightColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(baseColor, highlightColor, baseColor),
+        start = Offset(shimmerX - 200f, 0f),
+        end = Offset(shimmerX + 200f, 180f)
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
-        val skeletonColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(150.dp)
                 .clip(RoundedCornerShape(24.dp))
-                .background(skeletonColor)
+                .background(shimmerBrush)
         )
         Spacer(Modifier.height(16.dp))
         repeat(5) {
@@ -449,7 +579,7 @@ fun DetalleCargaSkeleton() {
                     .height(90.dp)
                     .padding(vertical = 6.dp)
                     .clip(RoundedCornerShape(20.dp))
-                    .background(skeletonColor)
+                    .background(shimmerBrush)
             )
         }
     }

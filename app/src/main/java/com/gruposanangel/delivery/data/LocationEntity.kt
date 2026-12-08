@@ -17,7 +17,8 @@ data class LocationEntity(
     val battery: Int,
     val timestamp: Long,
     val ruta: String,
-    val status: String
+    val status: String,
+    val isMock: Boolean = false
 )
 
 @Dao
@@ -25,7 +26,7 @@ interface LocationDao {
     @Insert
     suspend fun insertar(ubicacion: LocationEntity)
 
-    @Query("SELECT * FROM ubicaciones_pendientes ORDER BY timestamp ASC LIMIT 100")
+    @Query("SELECT * FROM ubicaciones_pendientes ORDER BY timestamp ASC LIMIT 50")
     suspend fun obtenerPendientes(): List<LocationEntity>
 
     @Query("SELECT COUNT(*) FROM ubicaciones_pendientes")

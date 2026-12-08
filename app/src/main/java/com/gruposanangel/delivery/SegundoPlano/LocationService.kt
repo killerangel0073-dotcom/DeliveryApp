@@ -1,6 +1,7 @@
 package com.gruposanangel.delivery.SegundoPlano
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,25 +13,40 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import kotlin.math.sqrt
 import android.media.MediaPlayer
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
-import android.location.Location
-import android.os.BatteryManager
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationCompat
 import com.google.android.gms.location.*
-import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
-import com.google.firebase.firestore.SetOptions
+import com.gruposanangel.delivery.R
+import com.gruposanangel.delivery.data.AppDatabase
+import com.gruposanangel.delivery.data.RepositoryLocation
+import com.gruposanangel.delivery.utilidades.GoogleServicesUtils
+import com.gruposanangel.delivery.utilidades.TimeManager
+import com.gruposanangel.delivery.utilidades.hayInternet
 import kotlinx.coroutines.*
 import kotlinx.coroutines.tasks.await
 import okhttp3.MediaType.Companion.toMediaType
@@ -38,16 +54,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import com.gruposanangel.delivery.R
-import com.gruposanangel.delivery.data.AppDatabase
-import com.gruposanangel.delivery.data.RepositoryLocation
 import java.io.IOException
-import com.gruposanangel.delivery.SegundoPlano.LocationState
 import kotlin.coroutines.coroutineContext
-
-
-
-
 
 object LocationConfig {
     const val LIMITE_VELOCIDAD = 70f
@@ -56,7 +64,7 @@ object LocationConfig {
     const val DISTANCIA_MAX_SALTO = 2000f
     const val WAKELOCK_TIMEOUT = 10 * 60 * 1000L // 10 minutos
     const val NOTIFY_THROTTLE_MS = 120_000L
-    
+
     // Batching Audit (Firestore)
     const val BATCH_MIN_POINTS = 50
     const val BATCH_MAX_WAIT_TIME_MS = 15 * 60 * 1000L // 15 minutos
@@ -64,25 +72,22 @@ object LocationConfig {
 
 class LocationService : Service() {
 
-
-
-
-
     private var batteryReceiverRegistered = false
-    private var lastUploadedLocation: Location? = null // 🔥 Nueva: Controla el rastro real en Firestore
+    private var lastUploadedLocation: Location? = null
     private var lastUploadTimestamp: Long = 0
     private var lastBatchSyncTimestamp: Long = 0
+    private var lastBatchAttemptTimestamp: Long = 0
+    private var batchBackoffMs: Long = 30_000L
 
-    private val DISTANCIA_MINIMA = 7f
+    private val DISTANCIA_MINIMA_CARRETERA = 15f
+    private val DISTANCIA_MINIMA_BAJA_VEL = 5f
     private val INTERVALO_SUBIDA_MOVIMIENTO_MS = 5000L
-
-
     private val INTERVALO_MAX_QUIETO_MS = 30_000L
-// INTERVALO_SUBIDA_MS eliminado para evitar confusión
-
 
     private var lastLocation: Location? = null
-
+    private var lastFusedFixRealtimeMs: Long = 0L
+    private var nativeFallbackActive = false
+    private var locationManager: LocationManager? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val TAG = "LocationService"
@@ -91,32 +96,29 @@ class LocationService : Service() {
     private var fusedLocationClient: FusedLocationProviderClient? = null
     private val firebaseUser get() = FirebaseAuth.getInstance().currentUser
     private val firestore = FirebaseFirestore.getInstance()
-    private val rtdb = FirebaseDatabase.getInstance(RTDB_URL).reference // 🚀 RTDB con URL explícita
+    private val rtdb = FirebaseDatabase.getInstance(RTDB_URL).reference
     private lateinit var repoLocation: RepositoryLocation
+    private lateinit var visitEngine: VisitDetectionEngine
+    private lateinit var db: AppDatabase
+
+    @Volatile
     private var rutaNombreCache: String? = null
-    
-    // 🔥 Límite de velocidad sincronizado con Firebase
+    private var ultimaRecargaRutaMs: Long = 0L
+
+    // Límite de velocidad sincronizado con Firebase
     private var limiteVelocidadActual = 70f
     private var configListener: ListenerRegistration? = null
 
-    private var velocidadFiltrada = 0f
-    private var velocidadFiltradaUI = 0f
     val velocidadActual = mutableStateOf(0f)
 
-
     // ===============================
-// DOBLE VELOCIDAD (UI vs LÓGICA)
-// ===============================
-
-    // UI: más sensible, más fluida
+    // DOBLE VELOCIDAD (UI vs LÓGICA)
+    // ===============================
     private var velocidadUIInterna = 0f
     val velocidadUI = mutableStateOf(0f)
 
-    // Lógica: más estable (alertas, Firestore)
     private var velocidadLogicaInterna = 0f
     val velocidadLogica = mutableStateOf(0f)
-
-
 
     val alertaVelocidad = mutableStateOf<Float?>(null)
 
@@ -128,18 +130,33 @@ class LocationService : Service() {
 
     private var lastSupervisorNotifyAt = 0L
     private val supervisorNotifyThrottleMs = 120_000L
+    private var lastMockAlertAt = 0L
+
+    // Telemetría de conducción independiente de orientación (frenones, acelerones y baches/topes)
+    private var sensorManager: SensorManager? = null
+    private var linearAccelSensor: Sensor? = null
+    private var gravitySensor: Sensor? = null
+    private var rawAccelSensor: Sensor? = null
+    private var accelListenerRegistered = false
+    private val gravityVec = FloatArray(3)
+    @Volatile private var hasGravityFix = false
+    @Volatile private var horizEmaG = 0f
+    @Volatile private var picoHorizSostenidoG = 0f
+    @Volatile private var picoHorizTs = 0L
+    @Volatile private var picoVertBacheG = 0f
+    @Volatile private var picoVertBacheTs = 0L
+    private var prevSpeedKmhRaw: Float? = null
+    private var prevSpeedElapsedMs: Long = 0L
+    private var lastDrivingEventMs: Long = 0L
+    private var lastBumpEventMs: Long = 0L
 
     private val CHANNEL_LOCATION = "location_channel_v1"
     private val CHANNEL_ALERTS = "velocidad_alert_channel_v1"
-
-    // ... (Tus variables y configuración de FusedLocationClient)
-// En LocationService.kt
 
     override fun onCreate() {
         super.onCreate()
         isRunning = true
 
-        // 1. Validar permisos antes de cualquier acción de Foreground
         if (!tienePermisosUbicacion()) {
             Log.e(TAG, "❌ Permisos ausentes en onCreate. Abortando servicio.")
             stopSelf()
@@ -149,13 +166,7 @@ class LocationService : Service() {
         try {
             createLocationChannelIfNeeded()
             createAlertsChannelIfNeeded()
-            
-            // 🔥 Android 14+ requiere especificar el tipo si está en el manifiesto
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(1, buildNotification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-            } else {
-                startForeground(1, buildNotification())
-            }
+            iniciarForegroundSeguro()
         } catch (e: Exception) {
             Log.e(TAG, "❌ Crash fatal al iniciar startForeground: ${e.message}")
             stopSelf()
@@ -163,74 +174,92 @@ class LocationService : Service() {
         }
 
         try {
-            if (com.gruposanangel.delivery.utilidades.GoogleServicesUtils.isGooglePlayServicesAvailable(this)) {
+            if (GoogleServicesUtils.isGooglePlayServicesAvailable(this)) {
                 fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
             } else {
-                Log.w(TAG, "⚠️ Huawei/Sin GMS detectado: FusedLocation deshabilitado.")
+                Log.w(TAG, "⚠️ Huawei/Sin GMS detectado: activando LocationManager nativo.")
             }
         } catch (e: Exception) {
-            Log.e(TAG, "❌ Error crítico instanciando FusedLocation: ${e.message}")
+            Log.e(TAG, "❌ Error instanciando FusedLocation: ${e.message}")
         }
-        
-        val db = AppDatabase.getDatabase(this)
-        repoLocation = RepositoryLocation(db.locationDao())
 
-        // Inicializar límite desde SharedPreferences (último valor conocido)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        linearAccelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        rawAccelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        db = AppDatabase.getDatabase(this)
+        repoLocation = RepositoryLocation(db.locationDao(), db.visitaDao())
+        visitEngine = VisitDetectionEngine(db.clienteDao(), db.visitaDao())
+
         val prefs = getSharedPreferences("config_gps", Context.MODE_PRIVATE)
         limiteVelocidadActual = prefs.getFloat("limite_velocidad", 70f)
+        rutaNombreCache = prefs.getString("ruta_cache", null)
 
-        adquirirWakeLock()
+        renovarWakeLock()
         requestLocationUpdates()
         registrarBatteryReceiver()
         iniciarWatchdog()
         iniciarEscuchaConfiguracion()
 
         serviceScope.launch {
-            precargarRutaSuspend()
-            // Iniciamos el motor único de sincronización
+            visitEngine.refrescarClientesSiNecesario(forzar = true)
+            firebaseUser?.uid?.let { cargarRutaConCache(it, forzar = true) }
             iniciarLoopDeSincronizacionUnificado()
         }
     }
 
+    private fun iniciarForegroundSeguro() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        } else {
+            startForeground(1, buildNotification())
+        }
+    }
+
     // ==========================================
-    // MOTOR ÚNICO DE SINCRONIZACIÓN (OPTIMIZADO)
+    // MOTOR ÚNICO DE SINCRONIZACIÓN (SIN POLLING A FIRESTORE)
     // ==========================================
     private suspend fun iniciarLoopDeSincronizacionUnificado() {
         while (coroutineContext.isActive) {
-            delay(1000) // Tick de revisión cada segundo
+            delay(2000) // Revisión cada 2s; las lecturas GPS alimentan VisitEngine en tiempo real
+
+            val user = firebaseUser ?: continue
+            val ruta = cargarRutaConCache(user.uid, forzar = false)
+
+            // Respaldo GNSS nativo si Fused lleva > 15s sin entregar señal (zonas rurales / túneles)
+            val tiempoSinFused = SystemClock.elapsedRealtime() - lastFusedFixRealtimeMs
+            if (fusedLocationClient == null || (lastFusedFixRealtimeMs > 0 && tiempoSinFused > 15_000L)) {
+                withContext(Dispatchers.Main) { activarFallbackNativo() }
+            }
 
             val loc = lastLocation ?: continue
-            val user = firebaseUser ?: continue
-            
-            // 🛡️ FILTRO DE RASTREO ESTRICTO
-            // Solo subimos ubicación si el usuario tiene una ruta asignada explícitamente.
-            // Si no tiene ruta, el servicio sigue funcionando localmente (para distancias en UI)
-            // pero se mantiene en "Modo Pasivo" (sin subir a la nube).
-            val ruta = cargarRutaSuspend(user.uid) 
+
             if (ruta == null) {
-                // Modo Pasivo: Actualizamos solo el estado local para distancias
                 LocationState.updateUbicacion(loc)
-                continue 
+                continue
             }
 
             val now = System.currentTimeMillis()
             val tiempoSinSubir = now - lastUploadTimestamp
-            
-            // Calculamos distancia desde el último punto sincronizado
             val distanciaDesdeUltimaSubida = lastUploadedLocation?.distanceTo(loc) ?: Float.MAX_VALUE
-            
+
             val velocidad = velocidadActual.value
             val statusActual = if (velocidad > 1.5f) "MOVING" else "ONLINE"
 
-            // 1. Condición de MOVIMIENTO: > 7 metros y han pasado al menos 5 segundos
-            val debeSubirPorMovimiento = distanciaDesdeUltimaSubida >= DISTANCIA_MINIMA && 
-                                        tiempoSinSubir >= INTERVALO_SUBIDA_MOVIMIENTO_MS
+            // Muestreo adaptativo: alta resolución cerca de clientes o a baja velocidad
+            val altaResolucion = velocidad <= 15f || visitEngine.estaCercaDeAlgunCliente(loc)
+            val umbralDistancia = if (altaResolucion) DISTANCIA_MINIMA_BAJA_VEL else DISTANCIA_MINIMA_CARRETERA
 
-            // 2. Condición de TIEMPO (HEARTBEAT): > 30 segundos (esté quieto o no)
+            val debeSubirPorMovimiento = distanciaDesdeUltimaSubida >= umbralDistancia &&
+                    tiempoSinSubir >= INTERVALO_SUBIDA_MOVIMIENTO_MS
+
             val debeSubirPorTiempo = tiempoSinSubir >= INTERVALO_MAX_QUIETO_MS
 
             if (debeSubirPorMovimiento || debeSubirPorTiempo) {
-                // 1. VÍA DE AUDITORÍA: Guardar en Room (Silencioso, sin Firestore batch por ahora)
+                val gpsTimestamp = if (loc.time > TimeManager.MIN_TIMESTAMP_VALIDO) loc.time else now
+                val esMock = LocationCompat.isMock(loc)
+
                 repoLocation.guardarUbicacion(
                     lat = loc.latitude,
                     lng = loc.longitude,
@@ -238,51 +267,61 @@ class LocationService : Service() {
                     speed = velocidad,
                     battery = BatteryState.state.value.level,
                     ruta = ruta,
-                    status = statusActual
-                )
-                
-                // 2. VÍA RÁPIDA: Actualizar RTDB para Live Tracking (Cada 5-30s según movimiento)
-                actualizarRealtimeLive(
-                    uid = user.uid,
-                    lat = loc.latitude,
-                    lng = loc.longitude,
-                    accuracy = loc.accuracy,
-                    speed = velocidad,
-                    bearing = loc.bearing,
-                    battery = BatteryState.state.value.level,
-                    isCharging = BatteryState.state.value.isCharging,
                     status = statusActual,
-                    ruta = ruta
+                    timestampMs = gpsTimestamp,
+                    isMock = esMock
                 )
-                
+
+                if (hayInternet(this@LocationService)) {
+                    actualizarRealtimeLive(
+                        uid = user.uid,
+                        lat = loc.latitude,
+                        lng = loc.longitude,
+                        accuracy = loc.accuracy,
+                        speed = velocidad,
+                        bearing = loc.bearing,
+                        battery = BatteryState.state.value.level,
+                        isCharging = BatteryState.state.value.isCharging,
+                        status = statusActual,
+                        ruta = ruta
+                    )
+                }
+
                 lastUploadTimestamp = now
                 lastUploadedLocation = Location(loc)
-                
-                Log.d(TAG, "📡 Sync local + RTDB ($ruta). Motivo: ${if(debeSubirPorMovimiento) "Movimiento" else "Heartbeat"}")
             }
 
             // ==========================================
-            // 🚀 PASO 2: LOGICA DE RÁFAGA (BATCHING)
+            // PASO 2: BATCHING INTELIGENTE CON BACKOFF + WORKMANAGER
             // ==========================================
             val tiempoDesdeUltimoBatch = now - lastBatchSyncTimestamp
+            val tiempoDesdeUltimoIntento = now - lastBatchAttemptTimestamp
             val conteoPendientes = repoLocation.obtenerConteoPendientes()
 
-            val debeSincronizarBatch = conteoPendientes >= LocationConfig.BATCH_MIN_POINTS || 
-                                     tiempoDesdeUltimoBatch >= LocationConfig.BATCH_MAX_WAIT_TIME_MS
+            val debeSincronizarBatch = conteoPendientes >= LocationConfig.BATCH_MIN_POINTS ||
+                    (conteoPendientes > 0 && tiempoDesdeUltimoBatch >= LocationConfig.BATCH_MAX_WAIT_TIME_MS)
 
-            if (debeSincronizarBatch && conteoPendientes > 0) {
-                val exito = repoLocation.sincronizarLoteAFirestore()
-                if (exito) {
-                    lastBatchSyncTimestamp = now
+            if (debeSincronizarBatch && tiempoDesdeUltimoIntento >= batchBackoffMs) {
+                lastBatchAttemptTimestamp = now
+                if (hayInternet(this@LocationService)) {
+                    val exitoLoc = repoLocation.sincronizarLoteAFirestore()
+                    val exitoVisitas = repoLocation.sincronizarVisitasPendientes()
+                    if (exitoLoc && exitoVisitas) {
+                        lastBatchSyncTimestamp = now
+                        batchBackoffMs = 30_000L
+                    } else {
+                        batchBackoffMs = (batchBackoffMs * 2).coerceAtMost(300_000L)
+                        LocationSyncWorker.enqueue(this@LocationService)
+                    }
+                } else {
+                    // Sin red: delegamos a WorkManager para que suba automáticamente al recuperar señal
+                    batchBackoffMs = (batchBackoffMs * 2).coerceAtMost(300_000L)
+                    LocationSyncWorker.enqueue(this@LocationService)
                 }
             }
         }
     }
 
-    /**
-     * Envía la ubicación actual al Realtime Database para el mapa en vivo.
-     * Estructura: /vendedores_en_vivo/{uid}
-     */
     private fun actualizarRealtimeLive(
         uid: String,
         lat: Double,
@@ -295,7 +334,6 @@ class LocationService : Service() {
         status: String,
         ruta: String
     ) {
-        Log.d(TAG, "📡 RTDB: Intentando actualizar ubicación para $ruta ($uid)")
         val data = mapOf(
             "latitude" to lat,
             "longitude" to lng,
@@ -309,8 +347,7 @@ class LocationService : Service() {
             "timestamp" to System.currentTimeMillis()
         )
         rtdb.child("vendedores_en_vivo").child(uid).setValue(data)
-            .addOnSuccessListener { Log.i(TAG, "✅ RTDB: Ubicación actualizada correctamente") }
-            .addOnFailureListener { e -> Log.e(TAG, "❌ RTDB Error en setValue: ${e.message}", e) }
+            .addOnFailureListener { e -> Log.w(TAG, "RTDB Error en setValue: ${e.message}") }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -319,30 +356,25 @@ class LocationService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        
+
         isRunning = true
 
         if (intent == null || intent.action == null) {
-            Log.d(TAG, "Reinicio por el sistema detectado (Sticky)")
-            // Si reinicia el sistema y no sabemos la acción, por seguridad lo ponemos en Foreground 
-            // solo si tiene una notificación previa, o simplemente intentamos recuperar el estado.
-            // Para simplicidad en producción, si hay reinicio forzamos foreground si es posible.
-            startForeground(1, buildNotification())
-            adquirirWakeLock()
+            Log.d(TAG, "Reinicio por el sistema detectado")
+            iniciarForegroundSeguro()
+            renovarWakeLock()
             requestLocationUpdates()
             iniciarWatchdog()
         } else {
             when (intent.action) {
                 ACTION_START -> {
-                    startForeground(1, buildNotification())
-                    adquirirWakeLock()
+                    iniciarForegroundSeguro()
+                    renovarWakeLock()
                     requestLocationUpdates()
                 }
                 ACTION_START_PASSIVE -> {
-                    // Modo pasivo: No llamamos a startForeground
-                    // Quitamos de foreground si ya estaba (por si cambió el rol del usuario)
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    adquirirWakeLock()
+                    renovarWakeLock()
                     requestLocationUpdates()
                     Log.i(TAG, "🛰️ Iniciando en modo PASIVO (Sin notificación)")
                 }
@@ -356,10 +388,8 @@ class LocationService : Service() {
         return START_NOT_STICKY
     }
 
-
     private fun registrarBatteryReceiver() {
         if (batteryReceiverRegistered) return
-
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
         registerReceiver(batteryReceiver, filter)
         batteryReceiverRegistered = true
@@ -381,30 +411,20 @@ class LocationService : Service() {
         return fine && background
     }
 
-
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: return
             val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+            if (scale <= 0) return
 
             val porcentaje = ((level * 100f) / scale).toInt()
-
-            // ✅ CORRECTO: detecta cargando y batería llena
             val isCharging =
                 status == BatteryManager.BATTERY_STATUS_CHARGING ||
                         status == BatteryManager.BATTERY_STATUS_FULL
-
             val isPlugged = plugged != 0
 
-            Log.d(
-                "BATTERY_RECEIVER",
-                "nivel=$porcentaje status=$status charging=$isCharging plugged=$isPlugged"
-            )
-
-            // ✅ UNA SOLA ACTUALIZACIÓN
             BatteryState.update(
                 level = porcentaje,
                 isCharging = isCharging,
@@ -413,37 +433,75 @@ class LocationService : Service() {
         }
     }
 
-
-
-
-
-
-
     private fun requestLocationUpdates() {
-        val client = fusedLocationClient ?: return
-        
-        // Configuramos para que SEA AGRESIVO buscando GPS real, no caché
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
-            .setMinUpdateIntervalMillis(2000L)
-            .setMaxUpdateDelayMillis(5000L)
-            .setWaitForAccurateLocation(true) // 🔥 CLAVE: No acepta lo primero que encuentre
+        val client = fusedLocationClient
+        if (client == null) {
+            activarFallbackNativo()
+            return
+        }
+
+        // Máxima precisión y respuesta inmediata: setWaitForAccurateLocation(false) evita congelamiento bajo techos de lámina
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000L)
+            .setMinUpdateIntervalMillis(1500L)
+            .setMaxUpdateDelayMillis(3000L)
+            .setWaitForAccurateLocation(false)
             .setMinUpdateDistanceMeters(0f)
             .build()
 
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             try {
                 client.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
-            } catch (e: Exception) { Log.e(TAG, "Error GPS", e) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error GPS Fused, activando fallback nativo", e)
+                activarFallbackNativo()
+            }
         }
     }
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
+            lastFusedFixRealtimeMs = SystemClock.elapsedRealtime()
+            if (nativeFallbackActive && fusedLocationClient != null) {
+                desactivarFallbackNativo()
+            }
             result.locations.forEach { procesarNuevaUbicacion(it) }
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun activarFallbackNativo() {
+        if (nativeFallbackActive) return
+        val lm = locationManager ?: return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+        try {
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, nativeLocationListener, Looper.getMainLooper())
+                nativeFallbackActive = true
+                Log.i(TAG, "🛰️ Fallback GNSS nativo activado")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error activando fallback nativo: ${e.message}")
+        }
+    }
 
+    private fun desactivarFallbackNativo() {
+        if (!nativeFallbackActive) return
+        try {
+            locationManager?.removeUpdates(nativeLocationListener)
+        } catch (_: Exception) { }
+        nativeFallbackActive = false
+        Log.i(TAG, "🛰️ Fallback GNSS nativo desactivado (Fused recuperado)")
+    }
+
+    private val nativeLocationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            procesarNuevaUbicacion(location)
+        }
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
 
     private fun iniciarWatchdog() {
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -457,7 +515,7 @@ class LocationService : Service() {
         val triggerAt = System.currentTimeMillis() + 20 * 60 * 1000L
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) { // Android 12+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 if (alarmManager.canScheduleExactAlarms()) {
                     val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAt, pendingIntent)
                     alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
@@ -465,28 +523,14 @@ class LocationService : Service() {
                     Log.w("Watchdog", "No se puede programar alarma exacta: permiso no concedido")
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAt,
-                    pendingIntent
-                )
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
             } else {
-                alarmManager.setExact(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAt,
-                    pendingIntent
-                )
+                alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
             }
-            Log.d("Watchdog", "Watchdog programado correctamente")
         } catch (se: SecurityException) {
             Log.e("Watchdog", "No se puede programar alarma exacta: ${se.message}")
         }
     }
-
-
-
-
-
 
     private fun iniciarEscuchaConfiguracion() {
         configListener?.remove()
@@ -499,55 +543,76 @@ class LocationService : Service() {
                 if (snapshot != null && snapshot.exists()) {
                     val nuevoLimite = snapshot.getDouble("limite_velocidad")?.toFloat() ?: 70f
                     limiteVelocidadActual = nuevoLimite
-                    
-                    // Guardamos en SharedPreferences como respaldo offline
-                    val prefs = getSharedPreferences("config_gps", Context.MODE_PRIVATE)
-                    prefs.edit().putFloat("limite_velocidad", nuevoLimite).apply()
-                    
+                    getSharedPreferences("config_gps", Context.MODE_PRIVATE)
+                        .edit().putFloat("limite_velocidad", nuevoLimite).apply()
                     Log.i(TAG, "Límite de velocidad actualizado desde Firebase: $nuevoLimite km/h")
                 }
             }
     }
 
     private fun procesarNuevaUbicacion(location: Location) {
-        // --- 1. FILTRO DE ANTIGÜEDAD (ANTI-CACHÉ) ---
-        val edadMs = System.currentTimeMillis() - location.time
-        if (edadMs > 90_000) {
-            Log.w(TAG, "Ignorada: Ubicación vieja detectada (Caché de la casa)")
+        // --- 0. ESCUDO ANTI-FRAUDE (MOCK GPS) ---
+        val esMock = LocationCompat.isMock(location)
+        if (esMock) {
+            LocationState.updateMockAlert(true)
+            val now = System.currentTimeMillis()
+            if (now - lastMockAlertAt > 30_000L) {
+                lastMockAlertAt = now
+                Log.e(TAG, "🚨 UBICACIÓN SIMULADA (MOCK GPS) DETECTADA. Fix bloqueado para validación.")
+            }
+            // Guardamos evidencia de fraude en Room si tiene ruta, pero NO actualizamos LocationState ni VisitEngine
+            serviceScope.launch {
+                val ruta = rutaNombreCache ?: return@launch
+                repoLocation.guardarUbicacion(
+                    lat = location.latitude,
+                    lng = location.longitude,
+                    accuracy = location.accuracy,
+                    speed = 0f,
+                    battery = BatteryState.state.value.level,
+                    ruta = ruta,
+                    status = "MOCK_DETECTED",
+                    timestampMs = System.currentTimeMillis(),
+                    isMock = true
+                )
+            }
+            return
+        } else if (LocationState.alertaMockGps.value) {
+            LocationState.updateMockAlert(false)
+        }
+
+        // --- 1. FILTRO DE ANTIGÜEDAD INMUNE A CAMBIO DE RELOJ (elapsedRealtimeNanos) ---
+        val edadMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
+        if (edadMs > 90_000L) {
+            Log.w(TAG, "Ignorada: Ubicación vieja detectada (${edadMs}ms)")
             return
         }
 
-        // --- 2. FILTRO DE PRECISIÓN ---
-        if (!location.hasAccuracy() || location.accuracy > 80f) {
-            Log.w(TAG, "Ignorada: Baja precisión (${location.accuracy}m)")
+        // --- 2. FILTRO DE PRECISIÓN ADAPTADO A CAMPO RURAL ---
+        if (!location.hasAccuracy() || location.accuracy > 120f) {
+            Log.w(TAG, "Ignorada: Precisión demasiado baja (${location.accuracy}m)")
             return
         }
 
-        // --- 3. FILTRO DE SALTOS IMPOSIBLES (CON AUTO-RESET) ---
+        // --- 3. FILTRO DE SALTOS IMPOSIBLES ---
         lastLocation?.let {
             val distancia = location.distanceTo(it)
             val deltaSegundos = (location.elapsedRealtimeNanos - it.elapsedRealtimeNanos) / 1_000_000_000f
 
             if (deltaSegundos > 0) {
                 val velocidadCalculada = (distancia / deltaSegundos) * 3.6f
-
-                // Si el salto es mayor a 250km/h Y la distancia es grande
-                if (velocidadCalculada > 250f && distancia > 2000) {
-                    Log.e(TAG, "⚠️ Salto detectado ($velocidadCalculada km/h). Reseteando caché para validar nueva zona.")
-
-                    // 🔥 LA CLAVE: Borramos el pasado.
-                    // Esto causa que el PRÓXIMO punto que llegue se acepte sin preguntas.
+                if (velocidadCalculada > LocationConfig.VELOCIDAD_MAX_SALTO && distancia > LocationConfig.DISTANCIA_MAX_SALTO) {
+                    Log.e(TAG, "⚠️ Salto detectado ($velocidadCalculada km/h). Reseteando referencia.")
                     lastLocation = null
                     lastUploadedLocation = null
-                    return // Ignoramos ESTE punto actual, pero el que viene en 1 segundo entrará OK.
+                    return
                 }
             }
         }
 
-        // 🔥 AJUSTE: Log de éxito para saber exactamente cuándo el GPS está sano
+        renovarWakeLock()
         Log.i(TAG, "✅ GPS OK → Provider: ${location.provider} | Precisión: ${location.accuracy}m")
 
-        // --- 4. CÁLCULO DE VELOCIDAD (VERSIÓN ROBUSTA) ---
+        // --- 4. CÁLCULO DE VELOCIDAD ---
         val speedKmhRaw = if (location.hasSpeed()) {
             location.speed * 3.6f
         } else {
@@ -558,51 +623,53 @@ class LocationService : Service() {
             } ?: 0f
         }
 
-
-
-
-
-
-
-
-        // Suavizado para la UI y Lógica
-// ===============================
-// 1️⃣ VELOCIDAD PARA UI (RESPONSIVA)
-// ===============================
         velocidadUIInterna = 0.65f * speedKmhRaw + 0.35f * velocidadUIInterna
         val velocidadFinalUI = if (velocidadUIInterna < 0.8f) 0f else velocidadUIInterna
-
         velocidadUI.value = velocidadFinalUI
         LocationState.updateVelocidad(velocidadFinalUI)
 
-// ===============================
-// 2️⃣ VELOCIDAD LÓGICA (ESTABLE)
-// ===============================
         velocidadLogicaInterna = 0.25f * speedKmhRaw + 0.75f * velocidadLogicaInterna
         val velocidadFinalLogica = if (velocidadLogicaInterna < 1.5f) 0f else velocidadLogicaInterna
-
         velocidadLogica.value = velocidadFinalLogica
-        velocidadActual.value = velocidadFinalLogica // 🔒 Mantienes compatibilidad total
+        velocidadActual.value = velocidadFinalLogica
 
+        // Activar sensores inerciales a cualquier velocidad de circulación (>= 3 km/h) para evaluar frenones, acelerones y baches/topes
+        actualizarEstadoSensorConduccion(velocidadFinalLogica, speedKmhRaw)
+        evaluarEventoConduccion(location, speedKmhRaw)
 
+        // --- 5. CONSERVAR TIMESTAMP REAL DEL FIX GPS ---
+        val fixCopia = Location(location)
+        lastLocation = fixCopia
+        LocationState.updateUbicacion(fixCopia)
 
-
-
-
-        // --- 5. ACTUALIZACIÓN DE REFERENCIA ÚNICA ---
-        lastLocation = Location(location).apply {
-            // Forzamos que el tiempo del objeto sea el tiempo actual del sistema
-            time = System.currentTimeMillis()
+        // --- 6. MOTOR AUTOMÁTICO DE VISITAS (PROXIMIDAD + PARADA + 60s) ---
+        val user = firebaseUser
+        val ruta = rutaNombreCache
+        if (user != null && !ruta.isNullOrBlank()) {
+            val fixTime = if (fixCopia.time > TimeManager.MIN_TIMESTAMP_VALIDO) fixCopia.time else System.currentTimeMillis()
+            serviceScope.launch {
+                val visitaCerrada = visitEngine.procesarUbicacion(
+                    location = fixCopia,
+                    velocidadKmh = velocidadFinalLogica,
+                    vendedorId = user.uid,
+                    rutaId = ruta,
+                    timestampMs = fixTime,
+                    esMock = false
+                )
+                if (visitaCerrada) {
+                    if (hayInternet(this@LocationService)) {
+                        val ok = repoLocation.sincronizarVisitasPendientes()
+                        if (!ok) LocationSyncWorker.enqueue(this@LocationService)
+                    } else {
+                        LocationSyncWorker.enqueue(this@LocationService)
+                    }
+                }
+            }
         }
 
-        // 🔥 COMPARTIR CON EL RESTO DE LA APP
-        LocationState.updateUbicacion(location)
-
-
-
-        // --- 6. AUTO-DISPARO DE ALERTA CON UMBRAL ---
+        // --- 7. AUTO-DISPARO DE ALERTA DE VELOCIDAD ---
         val limiteMaximo = limiteVelocidadActual
-        val margenApagado = limiteMaximo - 2f // 🚩 Umbral pequeño para que no "parpadee" la alarma
+        val margenApagado = limiteMaximo - 2f
 
         if (velocidadActual.value > limiteMaximo) {
             if (!alarmaActiva) {
@@ -611,7 +678,6 @@ class LocationService : Service() {
                 Log.w(TAG, "🚨 ALERTA: Exceso detectado (>${limiteMaximo.toInt()} km/h)")
             }
         } else if (velocidadActual.value < margenApagado) {
-            // Solo se apaga cuando baja del margen
             if (alarmaActiva) {
                 alarmaActiva = false
                 detenerAlarma()
@@ -619,11 +685,7 @@ class LocationService : Service() {
                 Log.i(TAG, "✅ Velocidad normalizada (<${margenApagado.toInt()} km/h)")
             }
         }
-
-
     }
-
-
 
     private fun lanzarAlertaExceso(velocidad: Float) {
         alertaVelocidad.value = velocidad
@@ -636,7 +698,7 @@ class LocationService : Service() {
             serviceScope.launch {
                 try {
                     val user = firebaseUser ?: return@launch
-                    val ruta = cargarRutaSuspend(user.uid) ?: return@launch
+                    val ruta = cargarRutaConCache(user.uid, forzar = false) ?: return@launch
                     val token = obtenerTokenSupervisor() ?: return@launch
                     enviarNotificacionSupervisorVelocidad(token, velocidad.toInt(), ruta, user.uid)
                 } catch (e: Exception) { Log.e(TAG, "Error Supervisor Alerta", e) }
@@ -656,8 +718,6 @@ class LocationService : Service() {
         } catch (e: Exception) { null }
     }
 
-
-    // Variable de clase (UNA SOLA INSTANCIA)
     private val httpClient = OkHttpClient()
 
     private fun enviarNotificacionSupervisorVelocidad(
@@ -680,28 +740,19 @@ class LocationService : Service() {
             .post(json.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        // 🔥 AQUÍ ESTÁ LA CLAVE
         httpClient.newCall(request).enqueue(object : okhttp3.Callback {
-
             override fun onFailure(call: okhttp3.Call, e: IOException) {
                 Log.e(TAG, "Error red supervisor", e)
             }
-
             override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                 response.close()
             }
         })
     }
 
-
-    // ==========================================
-    // SISTEMA Y UTILIDADES
-    // ==========================================
-
-    private var vibrando = false // Control de estado para evitar saturar el hardware
+    private var vibrando = false
 
     private fun gestionarVibracion(encender: Boolean) {
-        // 🛡️ Blindaje: Si ya estamos en el estado deseado, no hacemos nada
         if (encender && vibrando) return
         if (!encender && !vibrando) return
 
@@ -716,74 +767,51 @@ class LocationService : Service() {
 
             if (encender) {
                 vibrando = true
-                val timings = longArrayOf(0, 500, 500) // Espera 0, Vibra 500, Espera 500
-
+                val timings = longArrayOf(0, 500, 500)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    // Forzamos intensidad máxima (255)
                     val amplitudes = intArrayOf(0, 255, 0)
-                    val effect = android.os.VibrationEffect.createWaveform(timings, amplitudes, 0) // 0 = repite
+                    val effect = android.os.VibrationEffect.createWaveform(timings, amplitudes, 0)
                     vibrator.vibrate(effect)
                 } else {
                     @Suppress("DEPRECATION")
                     vibrator.vibrate(timings, 0)
                 }
-                Log.d(TAG, "📳 Motor de vibración: ACTIVADO (Máxima potencia)")
             } else {
                 vibrando = false
                 vibrator.cancel()
-                Log.d(TAG, "📳 Motor de vibración: APAGADO")
             }
         } catch (e: Exception) {
-            vibrando = false // Reset en caso de error
+            vibrando = false
             Log.e(TAG, "❌ Error en motor de vibración: ${e.message}")
         }
     }
 
     private fun reproducirAlarma() {
         try {
-            // 1. Si ya está sonando, no hacemos nada
             if (mediaPlayer?.isPlaying == true) return
-
-            // 2. Limpieza previa por seguridad
             detenerAlarma()
-
-            // 🔥 ENCENDER VIBRACIÓN
             gestionarVibracion(true)
 
-            // 3. Crear e iniciar
             mediaPlayer = MediaPlayer.create(applicationContext, R.raw.aaaeee)?.apply {
-
-                // 🔴 MANEJO DE ERROR AQUÍ
                 setOnErrorListener { _, what, extra ->
                     Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
                     detenerAlarma()
-                    true // true = error manejado, evita crash
+                    true
                 }
-
                 isLooping = true
                 setVolume(1.0f, 1.0f)
                 start()
             }
-
-            Log.d(TAG, "Alarma iniciada correctamente")
-
         } catch (e: Exception) {
             Log.e(TAG, "Error al reproducir sonido: ${e.message}")
         }
     }
 
-
-
     private fun detenerAlarma() {
         try {
-
-            // 🔥 APAGAR VIBRACIÓN
             gestionarVibracion(false)
-
             mediaPlayer?.let {
-                if (it.isPlaying) {
-                    it.stop()
-                }
+                if (it.isPlaying) it.stop()
                 it.release()
             }
         } catch (e: Exception) {
@@ -793,45 +821,71 @@ class LocationService : Service() {
         }
     }
 
-
-    private fun adquirirWakeLock() {
+    private fun renovarWakeLock() {
         try {
-            if (wakeLock?.isHeld == true) return
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Delisa::WakeLock")
-
-            // Sin parámetros = dura hasta que llames a release() en detenerTodo()
-            wakeLock?.acquire()
-            Log.d(TAG, "WakeLock: Protegiendo proceso indefinidamente")
-        } catch (e: Exception) { Log.e(TAG, "WakeLock Error", e) }
-    }
-
-    private suspend fun precargarRutaSuspend(): String? {
-        val user = firebaseUser ?: return null
-        return cargarRutaSuspend(user.uid)
-    }
-
-    private suspend fun cargarRutaSuspend(userId: String): String? {
-        return try {
-            val userDoc = firestore.collection("users").document(userId).get().await()
-            val rutaRef = userDoc.getDocumentReference("rutaAsignada")
-
-            if (rutaRef != null) {
-                val snapshot = rutaRef.get().await()
-                snapshot.getString("nombre") ?: rutaRef.id
-            } else {
-                null
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Delisa::WakeLock").apply {
+                    setReferenceCounted(false)
+                }
             }
+            // Adquisición con timeout acotado (10 min), renovada automáticamente mientras hay fixes activos
+            wakeLock?.acquire(LocationConfig.WAKELOCK_TIMEOUT)
         } catch (e: Exception) {
-            null
+            Log.e(TAG, "WakeLock Error", e)
         }
+    }
+
+    /**
+     * Obtiene el nombre de la ruta desde caché en memoria / Room / SharedPreferences,
+     * consultando Firestore como máximo cada 30 minutos (no cada segundo).
+     */
+    private suspend fun cargarRutaConCache(userId: String, forzar: Boolean): String? {
+        val now = System.currentTimeMillis()
+        if (!forzar && rutaNombreCache != null && (now - ultimaRecargaRutaMs) < 30 * 60_000L) {
+            return rutaNombreCache
+        }
+
+        // 1. Intentar desde Room (0 ms, offline-safe)
+        try {
+            val userLocal = db.usuarioDao().obtenerPorId(userId)
+            val rutaLocal = userLocal?.ultimaRutaNombre ?: userLocal?.ultimaRutaId
+            if (!rutaLocal.isNullOrBlank()) {
+                rutaNombreCache = rutaLocal
+                getSharedPreferences("config_gps", Context.MODE_PRIVATE)
+                    .edit().putString("ruta_cache", rutaLocal).apply()
+            }
+        } catch (_: Exception) { }
+
+        // 2. Refrescar desde Firestore solo si hay red y toca refresco
+        if (hayInternet(this) && (forzar || (now - ultimaRecargaRutaMs) >= 30 * 60_000L)) {
+            try {
+                val userDoc = firestore.collection("users").document(userId).get().await()
+                val rutaRef = userDoc.getDocumentReference("rutaAsignada")
+                val nombreRemoto = if (rutaRef != null) {
+                    val snapshot = rutaRef.get().await()
+                    snapshot.getString("nombre") ?: rutaRef.id
+                } else {
+                    null
+                }
+                rutaNombreCache = nombreRemoto
+                ultimaRecargaRutaMs = now
+                getSharedPreferences("config_gps", Context.MODE_PRIVATE).edit().apply {
+                    if (nombreRemoto != null) putString("ruta_cache", nombreRemoto) else remove("ruta_cache")
+                    apply()
+                }
+            } catch (_: Exception) {
+                ultimaRecargaRutaMs = now - 25 * 60_000L // reintenta en 5 min si falló
+            }
+        }
+        return rutaNombreCache
     }
 
     private fun buildNotification(): Notification {
         createLocationChannelIfNeeded()
         return NotificationCompat.Builder(this, CHANNEL_LOCATION)
             .setContentTitle("App Delisa")
-            .setContentText("Funcionando Correctamente")
+            .setContentText("Rastreo y validación de ruta activos")
             .setSmallIcon(R.drawable.ic_transparent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -841,7 +895,7 @@ class LocationService : Service() {
     private fun mostrarNotificacionLocal(titulo: String, mensaje: String) {
         createAlertsChannelIfNeeded()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
 
         val noti = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setContentTitle(titulo)
@@ -871,38 +925,44 @@ class LocationService : Service() {
     }
 
     private fun detenerTodo() {
-
         if (batteryReceiverRegistered) {
-            unregisterReceiver(batteryReceiver)
+            try { unregisterReceiver(batteryReceiver) } catch (_: Exception) { }
             batteryReceiverRegistered = false
         }
 
         isRunning = false
         configListener?.remove()
         configListener = null
-        try { fusedLocationClient?.removeLocationUpdates(locationCallback) } catch (e: Exception) {}
+        desregistrarSensorConduccion()
+        try { fusedLocationClient?.removeLocationUpdates(locationCallback) } catch (_: Exception) { }
+        desactivarFallbackNativo()
         detenerAlarma()
+
+        // Cerrar visita en curso y encolar sync antes de cancelar el job
+        runBlocking(Dispatchers.IO) {
+            try {
+                if (::visitEngine.isInitialized) {
+                    visitEngine.cerrarVisitaPendienteAlDetener()
+                }
+                LocationSyncWorker.enqueue(this@LocationService)
+            } catch (_: Exception) { }
+        }
+
         serviceJob.cancel()
-        if (wakeLock?.isHeld == true) wakeLock?.release()
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) { }
     }
-
-
-
-
-
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d(TAG, "Cierre por swipe detectado. Activando Watchdog de emergencia.")
-
         val intent = Intent(applicationContext, WatchdogReceiver::class.java)
-
         val pendingIntent = PendingIntent.getBroadcast(
             applicationContext,
             1001,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -912,27 +972,212 @@ class LocationService : Service() {
                 pendingIntent
             )
         } else {
-            alarmManager.set(
-                AlarmManager.RTC_WAKEUP,
-                System.currentTimeMillis() + 5_000,
-                pendingIntent
-            )
+            alarmManager.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5_000, pendingIntent)
         }
-
         super.onTaskRemoved(rootIntent)
     }
 
-
-
-
-
-
     override fun onDestroy() {
-
         super.onDestroy()
         detenerTodo()
     }
 
+    // ==========================================
+    // TELEMETRÍA DE CONDUCCIÓN 3D (INDEPENDIENTE DE ORIENTACIÓN)
+    // Proyecta la aceleración sobre el vector gravedad real del teléfono para separar:
+    //  - Componente VERTICAL (topes / baches / impactos de suspensión)
+    //  - Componente HORIZONTAL sostenida (frenones y acelerones bruscos)
+    // ==========================================
+    private val drivingSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (event == null) return
+            when (event.sensor.type) {
+                Sensor.TYPE_GRAVITY -> {
+                    gravityVec[0] = event.values[0]
+                    gravityVec[1] = event.values[1]
+                    gravityVec[2] = event.values[2]
+                    hasGravityFix = true
+                }
+                Sensor.TYPE_LINEAR_ACCELERATION -> {
+                    procesarVectorLineal(event.values[0], event.values[1], event.values[2])
+                }
+                Sensor.TYPE_ACCELEROMETER -> {
+                    // Respaldo universal para equipos sin sensor virtual TYPE_LINEAR_ACCELERATION / TYPE_GRAVITY
+                    val alpha = 0.85f
+                    if (!hasGravityFix) {
+                        gravityVec[0] = event.values[0]
+                        gravityVec[1] = event.values[1]
+                        gravityVec[2] = event.values[2]
+                        hasGravityFix = true
+                        return
+                    }
+                    gravityVec[0] = alpha * gravityVec[0] + (1f - alpha) * event.values[0]
+                    gravityVec[1] = alpha * gravityVec[1] + (1f - alpha) * event.values[1]
+                    gravityVec[2] = alpha * gravityVec[2] + (1f - alpha) * event.values[2]
+                    val lx = event.values[0] - gravityVec[0]
+                    val ly = event.values[1] - gravityVec[1]
+                    val lz = event.values[2] - gravityVec[2]
+                    procesarVectorLineal(lx, ly, lz)
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun procesarVectorLineal(ax: Float, ay: Float, az: Float) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val gNorm = sqrt(
+            gravityVec[0] * gravityVec[0] +
+                    gravityVec[1] * gravityVec[1] +
+                    gravityVec[2] * gravityVec[2]
+        )
+
+        val vertG: Float
+        val horizG: Float
+        if (hasGravityFix && gNorm in 6.0f..14.0f) {
+            val ux = gravityVec[0] / gNorm
+            val uy = gravityVec[1] / gNorm
+            val uz = gravityVec[2] / gNorm
+            // Proyección escalar sobre el eje vertical real de la Tierra (inmune a rotación del celular)
+            val dot = ax * ux + ay * uy + az * uz
+            vertG = kotlin.math.abs(dot) / 9.81f
+            // Vector residual paralelo al plano de la calle
+            val hx = ax - dot * ux
+            val hy = ay - dot * uy
+            val hz = az - dot * uz
+            horizG = sqrt(hx * hx + hy * hy + hz * hz) / 9.81f
+        } else {
+            val totalG = sqrt(ax * ax + ay * ay + az * az) / 9.81f
+            vertG = totalG * 0.7f
+            horizG = totalG * 0.7f
+        }
+
+        // Suavizado horizontal: filtra golpes instantáneos de 1 muestra y retiene frenados/aceleraciones reales
+        horizEmaG = 0.45f * horizG + 0.55f * horizEmaG
+        if (nowMs - picoHorizTs > 3_500L || horizEmaG > picoHorizSostenidoG) {
+            picoHorizSostenidoG = horizEmaG
+            picoHorizTs = nowMs
+        }
+
+        // Impacto vertical dominante -> candidato a bache / tope (solo si domina claramente sobre el plano horizontal)
+        if (vertG >= 0.85f && vertG >= horizG * 1.15f) {
+            if (nowMs - picoVertBacheTs > 3_000L || vertG > picoVertBacheG) {
+                picoVertBacheG = vertG
+                picoVertBacheTs = nowMs
+            }
+        }
+    }
+
+    private fun actualizarEstadoSensorConduccion(velocidadLogicaKmh: Float, velocidadRawKmh: Float) {
+        val sm = sensorManager ?: return
+        val enMovimiento = velocidadLogicaKmh >= 3f || velocidadRawKmh >= 3f
+        if (enMovimiento && !accelListenerRegistered) {
+            try {
+                val usarFusionNativa = linearAccelSensor != null && gravitySensor != null
+                if (usarFusionNativa) {
+                    sm.registerListener(drivingSensorListener, gravitySensor, SensorManager.SENSOR_DELAY_UI)
+                    sm.registerListener(drivingSensorListener, linearAccelSensor, SensorManager.SENSOR_DELAY_UI)
+                    accelListenerRegistered = true
+                } else if (rawAccelSensor != null) {
+                    sm.registerListener(drivingSensorListener, rawAccelSensor, SensorManager.SENSOR_DELAY_UI)
+                    accelListenerRegistered = true
+                }
+            } catch (_: Exception) { }
+        } else if (velocidadLogicaKmh < 1.5f && velocidadRawKmh < 1.5f && accelListenerRegistered) {
+            desregistrarSensorConduccion()
+        }
+    }
+
+    private fun desregistrarSensorConduccion() {
+        if (!accelListenerRegistered) return
+        try {
+            sensorManager?.unregisterListener(drivingSensorListener)
+        } catch (_: Exception) { }
+        accelListenerRegistered = false
+        horizEmaG = 0f
+        picoHorizSostenidoG = 0f
+        picoVertBacheG = 0f
+        hasGravityFix = false
+    }
+
+    private fun evaluarEventoConduccion(location: Location, speedKmhRaw: Float) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val prevV = prevSpeedKmhRaw
+        val prevT = prevSpeedElapsedMs
+        prevSpeedKmhRaw = speedKmhRaw
+        prevSpeedElapsedMs = nowElapsed
+
+        if (prevV == null || prevT <= 0L) return
+        val maxAccPermitida = if (location.hasSpeed()) 25f else 15f
+        if (!location.hasAccuracy() || location.accuracy > maxAccPermitida) return
+
+        val dtSec = (nowElapsed - prevT) / 1000f
+        if (dtSec !in 0.8f..4.5f) return
+
+        val dv = speedKmhRaw - prevV
+        val tasa = dv / dtSec
+        val ruta = rutaNombreCache ?: return
+        val fixTime = if (location.time > TimeManager.MIN_TIMESTAMP_VALIDO) location.time else System.currentTimeMillis()
+
+        // 1. Evaluar FRENÓN o ACELERÓN BRUSCO (a cualquier velocidad, incluso maniobras bruscas a baja velocidad)
+        val tieneFuerzaHorizSostenida = (nowElapsed - picoHorizTs) <= 3_500L && picoHorizSostenidoG >= 0.30f
+        val tipoManiobra = if (nowElapsed - lastDrivingEventMs >= 8_000L) {
+            when {
+                (dv <= -20f && tasa <= -12.5f) || (dv <= -14f && tasa <= -9.0f && tieneFuerzaHorizSostenida) -> "HARD_BRAKE"
+                (dv >= 20f && tasa >= 11.5f) || (dv >= 14f && tasa >= 8.5f && tieneFuerzaHorizSostenida) -> "HARD_ACCEL"
+                else -> null
+            }
+        } else null
+
+        if (tipoManiobra != null) {
+            lastDrivingEventMs = nowElapsed
+            picoVertBacheG = 0f // Evitar duplicar como bache si la sacudida fue parte del frenón/acelerón
+            val gHorizLog = picoHorizSostenidoG
+            serviceScope.launch {
+                repoLocation.guardarUbicacion(
+                    lat = location.latitude,
+                    lng = location.longitude,
+                    accuracy = location.accuracy,
+                    speed = speedKmhRaw,
+                    battery = BatteryState.state.value.level,
+                    ruta = ruta,
+                    status = tipoManiobra,
+                    timestampMs = fixTime,
+                    isMock = false
+                )
+            }
+            Log.w(TAG, "🚗 Evento $tipoManiobra: Δv=${dv.toInt()} km/h en ${"%.1f".format(dtSec)}s (tasa=${"%.1f".format(tasa)} km/h/s, horizG=${"%.2f".format(gHorizLog)})")
+            return
+        }
+
+        // 2. Evaluar IMPACTO POR BACHE O TOPE (pico vertical real en movimiento sin frenada violenta)
+        val hayImpactoVertical = (nowElapsed - picoVertBacheTs) <= 3_000L && picoVertBacheG >= 0.85f
+        val circulando = speedKmhRaw >= 8f && prevV >= 8f
+        val sinFrenadaBrusca = kotlin.math.abs(dv) < 12f
+        if (hayImpactoVertical && circulando && sinFrenadaBrusca &&
+            (nowElapsed - lastBumpEventMs) >= 10_000L &&
+            (nowElapsed - lastDrivingEventMs) >= 3_500L
+        ) {
+            val gVertLog = picoVertBacheG
+            picoVertBacheG = 0f
+            lastBumpEventMs = nowElapsed
+            serviceScope.launch {
+                repoLocation.guardarUbicacion(
+                    lat = location.latitude,
+                    lng = location.longitude,
+                    accuracy = location.accuracy,
+                    speed = speedKmhRaw,
+                    battery = BatteryState.state.value.level,
+                    ruta = ruta,
+                    status = "BUMP_DETECTED",
+                    timestampMs = fixTime,
+                    isMock = false
+                )
+            }
+            Log.w(TAG, "🚧 Bache/Tope detectado a ${speedKmhRaw.toInt()} km/h (vertG=${"%.2f".format(gVertLog)})")
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 

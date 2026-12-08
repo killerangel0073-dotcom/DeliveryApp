@@ -5,10 +5,14 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -24,12 +28,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -50,10 +61,16 @@ import com.gruposanangel.delivery.data.AppDatabase
 import com.gruposanangel.delivery.data.FirebaseDataSource
 import com.gruposanangel.delivery.data.RepositoryCliente
 import com.gruposanangel.delivery.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
-fun CrearClienteScreen(navController: NavController, repository: RepositoryCliente?) {
+fun CrearClienteScreen(
+    navController: NavController,
+    repository: RepositoryCliente?,
+    isAdminOverride: Boolean? = null
+) {
     val context = LocalContext.current
     val isPreview = LocalInspectionMode.current
     
@@ -70,21 +87,41 @@ fun CrearClienteScreen(navController: NavController, repository: RepositoryClien
 
     val uiState by vm?.uiState?.collectAsState() ?: remember { mutableStateOf(RegistroUiState()) }
 
-    // 🔥 NUEVO: Disparar la obtención de ubicación al entrar
+    // 🔥 Disparar la obtención de ubicación al entrar
     LaunchedEffect(Unit) {
         vm?.fetchInitialLocation(context)
     }
 
-    val launcherCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp -> bmp?.let { vm?.let { v -> val file = v.createImageFile(context); v.saveBitmap(it, file); v.onImageSelected(file, it) } } }
+    val launcherCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
+        bmp?.let { vm?.onPhotoCaptured(context, it) }
+    }
+
+    val effectiveAdmin by produceState(initialValue = isAdminOverride ?: false, key1 = isAdminOverride) {
+        if (isAdminOverride != null) {
+            value = isAdminOverride
+        } else if (!isPreview) {
+            val puesto = withContext(Dispatchers.IO) {
+                repoUsuario.obtenerUsuarioActual()?.puestoTrabajo?.trim().orEmpty()
+            }
+            val p = puesto.uppercase()
+            val esAdminPuesto = p == "CEO" || p == "GERENTE GENERAL" || p == "SUPERVISOR" || p.contains("ADMINISTRACI")
+            val adminModoVendedor = context
+                .getSharedPreferences("admin_prefs", android.content.Context.MODE_PRIVATE)
+                .getBoolean("admin_modo_vendedor", false)
+            value = esAdminPuesto && !adminModoVendedor
+        }
+    }
 
     LaunchedEffect(uiState.status) {
         when (val status = uiState.status) {
             is RegistroUiStatus.Success -> {
                 Toast.makeText(context, "Cliente registrado exitosamente", Toast.LENGTH_SHORT).show()
                 // Navegar a la pantalla de ventas con el ID del nuevo cliente
-                navController.navigate("pantalla_ventas/${status.clienteId}") {
-                    // Opcional: Limpiar la pantalla de creación del historial para que al dar atrás no regrese aquí
-                    popUpTo("crear_cliente") { inclusive = true }
+                val currentRoute = navController.currentDestination?.route
+                navController.navigate("pantalla_ventas/${status.clienteId}?isAdminOverride=$effectiveAdmin") {
+                    if (currentRoute != null) {
+                        popUpTo(currentRoute) { inclusive = true }
+                    }
                 }
             }
             is RegistroUiStatus.Error -> {
@@ -113,6 +150,7 @@ fun CrearClienteContent(
     onGuardar: (String, String, String, String, String) -> Unit,
     onRetryLocation: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     var nombreNegocio by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     var nombreDueno by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     var telefono by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
@@ -121,6 +159,20 @@ fun CrearClienteContent(
     var expanded by remember { mutableStateOf(false) }
 
     val isLoading = uiState.status is RegistroUiStatus.Loading
+
+    // 🌊 Animación de entrada de la pantalla
+    var screenLoaded by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { screenLoaded = true }
+    val formAlpha by animateFloatAsState(
+        targetValue = if (screenLoaded) 1f else 0f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "formAlpha"
+    )
+    val formTranslationY by animateFloatAsState(
+        targetValue = if (screenLoaded) 0f else 30f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "formTranslationY"
+    )
 
     fun formatAsTitleCase(text: String): String {
         if (text.isBlank()) return ""
@@ -140,63 +192,246 @@ fun CrearClienteContent(
         }.joinToString(" ")
     }
 
+    // Interacción táctil en avatar
+    val photoInteraction = remember { MutableInteractionSource() }
+    val isPhotoPressed by photoInteraction.collectIsPressedAsState()
+    val photoScale by animateFloatAsState(
+        targetValue = if (isPhotoPressed && !isLoading) 0.95f else 1f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
+        label = "photoScale"
+    )
+
+    // Interacción táctil en botón guardar
+    val btnInteraction = remember { MutableInteractionSource() }
+    val isBtnPressed by btnInteraction.collectIsPressedAsState()
+    val btnScale by animateFloatAsState(
+        targetValue = if (isBtnPressed && !isLoading) 0.97f else 1f,
+        animationSpec = tween(90),
+        label = "btnScale"
+    )
+
+    // Destello de brillo continuo sobre el botón de guardar
+    val sheenTransition = rememberInfiniteTransition(label = "btnSheen")
+    val sheenProgress by sheenTransition.animateFloat(
+        initialValue = -0.3f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2800, delayMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "sheenProgress"
+    )
+
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+                .graphicsLayer {
+                    alpha = formAlpha
+                    translationY = formTranslationY
+                },
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Barra Superior
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp)
+                    .padding(vertical = 4.dp)
                     .shadow(2.dp, RoundedCornerShape(24.dp)), 
                 shape = RoundedCornerShape(24.dp), 
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = DelisaRed) }
-                    Text("NUEVO CLIENTE", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), 
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onBack()
+                    }) { 
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = DelisaRed) 
+                    }
+                    Text(
+                        "NUEVO CLIENTE", 
+                        style = MaterialTheme.typography.labelLarge, 
+                        fontWeight = FontWeight.Black, 
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
                 }
             }
+
             Spacer(Modifier.height(16.dp))
-            Box(Modifier.size(150.dp).padding(8.dp), contentAlignment = Alignment.BottomEnd) {
+
+            // 📸 Contenedor interactivo de foto del cliente (Opción A: 180.dp, imagen borde a borde)
+            Box(
+                Modifier
+                    .size(188.dp)
+                    .graphicsLayer {
+                        scaleX = photoScale
+                        scaleY = photoScale
+                    }, 
+                contentAlignment = Alignment.Center
+            ) {
+                if (uiState.imageBitmap == null) {
+                    ClientePlaceholderAura()
+                }
+
                 Card(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .shadow(4.dp, RoundedCornerShape(24.dp))
-                        .clickable { if (!isLoading) onTakePhoto() }, 
-                    shape = RoundedCornerShape(24.dp), 
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        .size(176.dp)
+                        .shadow(8.dp, RoundedCornerShape(26.dp))
+                        .clickable(
+                            interactionSource = photoInteraction,
+                            indication = null
+                        ) { 
+                            if (!isLoading) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onTakePhoto()
+                            }
+                        }, 
+                    shape = RoundedCornerShape(26.dp), 
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(
+                        2.dp, 
+                        if (uiState.imageBitmap != null) DelisaGreenDark.copy(alpha = 0.6f) else DelisaRed.copy(alpha = 0.35f)
+                    )
                 ) {
-                    if (uiState.imageBitmap != null) { Image(bitmap = uiState.imageBitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
-                    else { Box(Modifier.fillMaxSize().background(DelisaRed.copy(alpha = 0.05f)), contentAlignment = Alignment.Center) { Image(painter = painterResource(R.drawable.repartidor), contentDescription = null, modifier = Modifier.size(70.dp)) } }
+                    AnimatedContent(
+                        targetState = uiState.imageBitmap,
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + scaleIn(initialScale = 0.88f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)))
+                                .togetherWith(fadeOut(tween(150)))
+                        },
+                        label = "clienteFotoContent"
+                    ) { bmp ->
+                        if (bmp != null) { 
+                            Image(
+                                bitmap = bmp.asImageBitmap(), 
+                                contentDescription = "Foto capturada", 
+                                contentScale = ContentScale.Crop, 
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(26.dp))
+                            ) 
+                        } else { 
+                            Image(
+                                painter = painterResource(R.drawable.repartidor), 
+                                contentDescription = "Sin foto", 
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(26.dp))
+                            ) 
+                        }
+                    }
                 }
-                Surface(shape = CircleShape, color = if (isLoading) Color.Gray else DelisaRed, shadowElevation = 4.dp, modifier = Modifier.size(36.dp).clickable { if (!isLoading) onTakePhoto() }) { Icon(Icons.Outlined.PhotoCamera, null, tint = Color.White, modifier = Modifier.padding(8.dp)) }
+
+                // Botón circular de cámara flotante en la esquina inferior derecha
+                Surface(
+                    shape = CircleShape, 
+                    color = if (isLoading) Color.Gray else DelisaRed, 
+                    shadowElevation = 8.dp, 
+                    border = BorderStroke(2.5.dp, MaterialTheme.colorScheme.surface),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = (-2).dp, y = (-2).dp)
+                        .size(44.dp)
+                        .clickable { 
+                            if (!isLoading) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onTakePhoto()
+                            }
+                        }
+                ) { 
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Outlined.PhotoCamera, 
+                            null, 
+                            tint = Color.White, 
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
             }
-            Spacer(Modifier.height(24.dp))
+
+            Spacer(Modifier.height(18.dp))
+
+            // Tarjeta del Formulario
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .shadow(2.dp, RoundedCornerShape(24.dp)), 
+                    .shadow(3.dp, RoundedCornerShape(24.dp)), 
                 shape = RoundedCornerShape(24.dp), 
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    ModernOutlinedField("Nombre del negocio", nombreNegocio, Icons.Outlined.Storefront, { 
-                        val formatted = formatAsTitleCase(it.text)
-                        nombreNegocio = it.copy(text = formatted)
-                    })
-                    ModernOutlinedField("Nombre del dueño", nombreDueno, Icons.Outlined.Person, { 
-                        val formatted = formatAsTitleCase(it.text)
-                        nombreDueno = it.copy(text = formatted)
-                    })
-                    ModernOutlinedField("Teléfono", telefono, Icons.Outlined.Phone, { telefono = it }, KeyboardType.Number)
-                    ModernOutlinedField("Correo", correo, Icons.Outlined.Email, { correo = it }, KeyboardType.Email)
-                    ExposedDropdownMenuBox(expanded = expanded && !isLoading, onExpandedChange = { expanded = !expanded }) {
+                    ModernOutlinedField(
+                        label = "Nombre del negocio", 
+                        value = nombreNegocio, 
+                        icon = Icons.Outlined.Storefront, 
+                        onValueChange = { 
+                            val formatted = formatAsTitleCase(it.text)
+                            nombreNegocio = it.copy(text = formatted)
+                        }
+                    )
+
+                    ModernOutlinedField(
+                        label = "Nombre del dueño", 
+                        value = nombreDueno, 
+                        icon = Icons.Outlined.Person, 
+                        onValueChange = { 
+                            val formatted = formatAsTitleCase(it.text)
+                            nombreDueno = it.copy(text = formatted)
+                        }
+                    )
+
+                    ModernOutlinedField(
+                        label = "Teléfono", 
+                        value = telefono, 
+                        icon = Icons.Outlined.Phone, 
+                        onValueChange = { telefono = it }, 
+                        keyboardType = KeyboardType.Number
+                    )
+
+                    ModernOutlinedField(
+                        label = "Correo", 
+                        value = correo, 
+                        icon = Icons.Outlined.Email, 
+                        onValueChange = { correo = it }, 
+                        keyboardType = KeyboardType.Email
+                    )
+
+                    // Selector de Exhibidor con rotación suave en la flecha
+                    val dropdownRotation by animateFloatAsState(
+                        targetValue = if (expanded) 180f else 0f,
+                        animationSpec = tween(200),
+                        label = "dropdownRotation"
+                    )
+
+                    ExposedDropdownMenuBox(
+                        expanded = expanded && !isLoading, 
+                        onExpandedChange = { 
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            expanded = !expanded 
+                        }
+                    ) {
                         OutlinedTextField(
                             value = tipoExhibidor, 
                             onValueChange = {}, 
                             readOnly = true, 
                             label = { Text("Exhibidor") }, 
                             leadingIcon = { Icon(Icons.Outlined.Layers, null, tint = DelisaRed) }, 
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) }, 
+                            trailingIcon = { 
+                                Icon(
+                                    Icons.Outlined.ArrowDropDown,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.rotate(dropdownRotation)
+                                )
+                            }, 
                             modifier = Modifier.menuAnchor().fillMaxWidth(), 
                             shape = RoundedCornerShape(16.dp), 
                             colors = OutlinedTextFieldDefaults.colors(
@@ -212,7 +447,22 @@ fun CrearClienteContent(
                             onDismissRequest = { expanded = false },
                             modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                         ) {
-                            listOf("No asignado", "Mesa", "Normal", "Premium").forEach { opt -> DropdownMenuItem(text = { Text(opt, color = MaterialTheme.colorScheme.onSurface) }, onClick = { tipoExhibidor = opt; expanded = false }) }
+                            listOf("No asignado", "Mesa", "Normal", "Premium").forEach { opt -> 
+                                DropdownMenuItem(
+                                    text = { 
+                                        Text(
+                                            opt, 
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            fontWeight = if (opt == tipoExhibidor) FontWeight.Bold else FontWeight.Normal
+                                        ) 
+                                    }, 
+                                    onClick = { 
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        tipoExhibidor = opt
+                                        expanded = false 
+                                    }
+                                ) 
+                            }
                         }
                     }
                     
@@ -222,15 +472,25 @@ fun CrearClienteContent(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(20.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-                            border = BorderStroke(1.dp, DelisaRed.copy(0.2f))
+                            border = BorderStroke(1.dp, if (uiState.ubicacionValida) DelisaGreenDark.copy(0.3f) else DelisaRed.copy(0.2f))
                         ) {
                             Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                    Icon(Icons.Outlined.GpsFixed, null, tint = DelisaRed, modifier = Modifier.size(24.dp))
-                                    Spacer(Modifier.width(12.dp))
+                                    GpsPulseDot(isOnline = uiState.ubicacionValida)
+                                    Spacer(Modifier.width(10.dp))
                                     Column {
                                         Text("MODO CAPTURA NATIVA", fontSize = 10.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text(if (uiState.ubicacionValida) "GPS Conectado" else "Buscando satélites...", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (uiState.ubicacionValida) DelisaGreenDark else DelisaRed)
+                                        AnimatedContent(
+                                            targetState = uiState.ubicacionValida,
+                                            label = "gpsStatusNative"
+                                        ) { valida ->
+                                            Text(
+                                                if (valida) "GPS Conectado" else "Buscando satélites...", 
+                                                fontSize = 13.sp, 
+                                                fontWeight = FontWeight.Bold, 
+                                                color = if (valida) DelisaGreenDark else DelisaRed
+                                            )
+                                        }
                                     }
                                 }
                                 
@@ -247,7 +507,10 @@ fun CrearClienteContent(
                                 Spacer(Modifier.height(16.dp))
                                 
                                 Button(
-                                    onClick = onRetryLocation,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRetryLocation()
+                                    },
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surface, contentColor = DelisaRed),
@@ -272,7 +535,10 @@ fun CrearClienteContent(
                             )
                             if (!uiState.ubicacionValida && !isLoading) {
                                 IconButton(
-                                    onClick = onRetryLocation,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRetryLocation()
+                                    },
                                     modifier = Modifier.padding(end = 8.dp)
                                 ) {
                                     Icon(Icons.Outlined.Refresh, "Reintentar", tint = DelisaRed)
@@ -282,15 +548,154 @@ fun CrearClienteContent(
                     }
                 }
             }
+
             Spacer(Modifier.height(24.dp))
-            if (isLoading) { CircularProgressIndicator(color = DelisaRed) }
-            else { Button(onClick = { onGuardar(nombreNegocio.text, nombreDueno.text, telefono.text, correo.text, tipoExhibidor) }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = DelisaRed)) { Text("GUARDAR CLIENTE", fontWeight = FontWeight.ExtraBold) } }
+
+            // Botón interactivo de Guardar con destello y estado de carga fluido
+            Button(
+                onClick = { 
+                    if (!isLoading) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onGuardar(
+                            nombreNegocio.text, 
+                            nombreDueno.text, 
+                            telefono.text, 
+                            correo.text, 
+                            tipoExhibidor
+                        ) 
+                    }
+                }, 
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .graphicsLayer {
+                        scaleX = btnScale
+                        scaleY = btnScale
+                    }
+                    .clip(RoundedCornerShape(16.dp))
+                    .drawWithContent {
+                        drawContent()
+                        if (!isLoading && sheenProgress in -0.2f..1.4f) {
+                            val startX = size.width * sheenProgress
+                            drawRect(
+                                brush = Brush.linearGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        Color.White.copy(alpha = 0.18f),
+                                        Color.Transparent
+                                    ),
+                                    start = Offset(startX - 120f, 0f),
+                                    end = Offset(startX + 120f, size.height)
+                                )
+                            )
+                        }
+                    }, 
+                interactionSource = btnInteraction,
+                shape = RoundedCornerShape(16.dp), 
+                colors = ButtonDefaults.buttonColors(containerColor = DelisaRed),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp)
+            ) { 
+                AnimatedContent(
+                    targetState = isLoading,
+                    transitionSpec = {
+                        (fadeIn(tween(140)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140)))
+                            .togetherWith(fadeOut(tween(100)))
+                    },
+                    label = "btnGuardarContent"
+                ) { loading ->
+                    if (loading) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.5.dp
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text("GUARDANDO...", fontWeight = FontWeight.Black, color = Color.White)
+                        }
+                    } else {
+                        Text(
+                            "GUARDAR CLIENTE", 
+                            fontWeight = FontWeight.ExtraBold, 
+                            letterSpacing = 0.5.sp,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-fun ModernOutlinedField(label: String, value: TextFieldValue, icon: ImageVector, onValueChange: (TextFieldValue) -> Unit, keyboardType: KeyboardType = KeyboardType.Text, maxLines: Int = 1, readOnly: Boolean = false) {
+private fun ClientePlaceholderAura() {
+    val infiniteTransition = rememberInfiniteTransition(label = "clientePhotoPulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "photoPulseScale"
+    )
+    val pulseAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "photoPulseAlpha"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(176.dp)
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+                alpha = pulseAlpha
+            }
+            .border(2.dp, DelisaRed, RoundedCornerShape(28.dp))
+    )
+}
+
+@Composable
+private fun GpsPulseDot(isOnline: Boolean) {
+    val color = if (isOnline) DelisaGreenDark else DelisaRed
+    val infiniteTransition = rememberInfiniteTransition(label = "gpsDotPulse")
+    val pulse by infiniteTransition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "gpsDotPulseScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(10.dp)
+            .graphicsLayer {
+                scaleX = pulse
+                scaleY = pulse
+            }
+            .background(color, CircleShape)
+    )
+}
+
+@Composable
+fun ModernOutlinedField(
+    label: String, 
+    value: TextFieldValue, 
+    icon: ImageVector, 
+    onValueChange: (TextFieldValue) -> Unit, 
+    keyboardType: KeyboardType = KeyboardType.Text, 
+    maxLines: Int = 1, 
+    readOnly: Boolean = false
+) {
     OutlinedTextField(
         value = value, 
         onValueChange = onValueChange, 

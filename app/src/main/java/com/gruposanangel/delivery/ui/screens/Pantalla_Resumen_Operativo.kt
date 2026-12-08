@@ -775,29 +775,20 @@ fun PantallaResumenOperativo(navController: NavController) {
         )
     }
 
-    if (showDatePicker) {
-        val dateRangePickerState = rememberDateRangePickerState(initialSelectedStartDateMillis = startDate.time, initialSelectedEndDateMillis = endDate.time)
-        DeliveryTheme(darkTheme = ThemeConfig.isActuallyDark) {
-            DatePickerDialog(
-                onDismissRequest = { showDatePicker = false }, 
-                confirmButton = {
-                    TextButton(onClick = {
-                        val startMillis = dateRangePickerState.selectedStartDateMillis; val endMillis = dateRangePickerState.selectedEndDateMillis
-                        if (startMillis != null) {
-                            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")); cal.timeInMillis = startMillis
-                            val sDate = Calendar.getInstance().apply { set(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH), 0, 0, 0) }.time
-                            val eDate = if (endMillis != null) { cal.timeInMillis = endMillis; Calendar.getInstance().apply { set(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH), 23, 59, 59) }.time } else sDate
-                            startDate = sDate; endDate = eDate; showDatePicker = false
-                            viewModel.actualizarPeriodo(sDate, eDate)
-                        }
-                    }) { Text("ACEPTAR", fontWeight = FontWeight.Bold, color = DelisaRed) }
-                }, 
-                dismissButton = { TextButton(onClick = { showDatePicker = false }) { Text("CANCELAR") } }
-            ) {
-                DateRangePicker(state = dateRangePickerState, modifier = Modifier.height(500.dp))
-            }
+    com.gruposanangel.delivery.ui.components.DelisaDateRangePickerSheet(
+        show = showDatePicker,
+        onDismissRequest = { showDatePicker = false },
+        initialStartDateMillis = startDate.time,
+        initialEndDateMillis = endDate.time,
+        titulo = "PERIODO OPERATIVO",
+        onDateRangeSelected = { startMs, endMs ->
+            val sDate = Date(startMs)
+            val eDate = Date(endMs)
+            startDate = sDate
+            endDate = eDate
+            viewModel.actualizarPeriodo(sDate, eDate)
         }
-    }
+    )
 
     if (showPurchaseDialog) {
         var budgetInput by remember { mutableStateOf("45000") }

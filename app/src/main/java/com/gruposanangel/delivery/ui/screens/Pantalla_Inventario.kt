@@ -25,10 +25,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -142,8 +144,9 @@ fun PantallaInventarioContent(
                 titulo = if (verDanado) "DEVOLUCIONES/DAÑADOS" else (uiState.almacenSeleccionado ?: "MI INVENTARIO")
             )
 
-            // 🔹 BOTÓN DE ARQUEO / LIQUIDACIÓN (Solo para Admins viendo a un Vendedor)
-            if (uiState.isAdmin && uiState.almacenSeleccionado?.startsWith("Vendedor") == true && !uiState.esVistaGlobal) {
+            // 🔹 BOTÓN DE ARQUEO / LIQUIDACIÓN (Solo para Admins viendo a un Vendedor, oculto para Supervisor)
+            val esSupervisor = uiState.puestoTrabajo?.contains("SUPERVISOR", ignoreCase = true) == true
+            if (uiState.isAdmin && !esSupervisor && uiState.almacenSeleccionado?.startsWith("Vendedor") == true && !uiState.esVistaGlobal) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Button(
                     onClick = {
@@ -162,15 +165,22 @@ fun PantallaInventarioContent(
                 }
             }
 
-            // 🔹 SELECTOR DE PERFIL (Para todos si hay perfiles, o forzado para Admin en auditoría)
-            val mostrarSelectores = uiState.perfilesDisponibles.size > 1 || (uiState.isAdmin && !uiState.esVistaGlobal && uiState.almacenSeleccionado != null)
+            // 🔹 SELECTOR DE PERFIL
+            // Si el vendedor tiene 1 sola línea asignada (sin stock de otra línea), se muestra únicamente esa línea (sin TODO).
+            // Si tiene stock residual de otra línea ya retirada, se muestra [TODO | <líneas> | OTRAS].
+            val tieneLineaEspecifica = uiState.perfilesDisponibles.any { it.id != InventarioViewModel.PERFIL_ALL_ID }
+            val mostrarSelectores = !uiState.esVistaGlobal && (
+                uiState.perfilesDisponibles.size > 1 ||
+                tieneLineaEspecifica ||
+                (uiState.isAdmin && uiState.almacenSeleccionado != null)
+            )
             
             if (mostrarSelectores) {
                 PerfilVentaSelector(
                     perfiles = uiState.perfilesDisponibles,
                     seleccionado = uiState.perfilSeleccionado,
                     onSeleccionar = onPerfilSelect,
-                    siempreMostrar = uiState.isAdmin && !uiState.esVistaGlobal
+                    siempreMostrar = true
                 )
             }
 
@@ -224,15 +234,37 @@ fun PantallaInventarioContent(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(), 
-                        // verticalArrangement = Arrangement.spacedBy(10.dp), 
                         contentPadding = PaddingValues(bottom = 20.dp)
                     ) {
                         productosPorCategoria.forEach { (categoria, productos) ->
                             item(key = "header_${categoria}_${if (verDanado) "bad" else "good"}") {
                                 CategoryHeader(categoria)
                             }
-                            items(productos, key = { it.id + (if (verDanado) "_bad" else "_good") }) { producto ->
-                                ItemProductoInventario(producto, esDanado = verDanado)
+                            itemsIndexed(productos, key = { _, prod -> prod.id + (if (verDanado) "_bad" else "_good") }) { index, producto ->
+                                // 🌊 Cascada rápida escalonada
+                                var itemVisible by remember(producto.id, verDanado, uiState.almacenSeleccionado, uiState.perfilSeleccionado) { mutableStateOf(false) }
+                                LaunchedEffect(producto.id, verDanado, uiState.almacenSeleccionado, uiState.perfilSeleccionado) {
+                                    itemVisible = true
+                                }
+                                val itemAlpha by animateFloatAsState(
+                                    targetValue = if (itemVisible) 1f else 0f,
+                                    animationSpec = tween(durationMillis = 200, delayMillis = (index.coerceAtMost(6)) * 20, easing = FastOutSlowInEasing),
+                                    label = "prodAlpha_$index"
+                                )
+                                val itemTranslationY by animateFloatAsState(
+                                    targetValue = if (itemVisible) 0f else 15f,
+                                    animationSpec = tween(durationMillis = 200, delayMillis = (index.coerceAtMost(6)) * 20, easing = FastOutSlowInEasing),
+                                    label = "prodTransY_$index"
+                                )
+
+                                ItemProductoInventario(
+                                    producto = producto, 
+                                    esDanado = verDanado,
+                                    modifier = Modifier.graphicsLayer {
+                                        alpha = itemAlpha
+                                        translationY = itemTranslationY
+                                    }
+                                )
                                 Spacer(Modifier.height(10.dp))
                             }
                         }
@@ -255,9 +287,24 @@ fun AdminInventoryHeader(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     
+    // 🎛️ Touch-pop elástico reactivo
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.97f else 1f,
+        targetValue = if (isPressed) 1.02f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
         label = "headerScale"
+    )
+    val elevationAnim by animateDpAsState(
+        targetValue = if (isPressed) 6.dp else 3.dp,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+        label = "headerElevation"
+    )
+
+    val globalInteraction = remember { MutableInteractionSource() }
+    val isGlobalPressed by globalInteraction.collectIsPressedAsState()
+    val globalScale by animateFloatAsState(
+        targetValue = if (isGlobalPressed) 0.90f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "globalScale"
     )
     
     Row(
@@ -273,7 +320,7 @@ fun AdminInventoryHeader(
                     scaleX = scale
                     scaleY = scale
                 }
-                .shadow(if (isPressed) 2.dp else 4.dp, RoundedCornerShape(16.dp))
+                .shadow(elevationAnim, RoundedCornerShape(16.dp))
                 .clickable(
                     interactionSource = interactionSource,
                     indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
@@ -362,11 +409,18 @@ fun AdminInventoryHeader(
             }
         }
 
-        // Botón Vista Global Premium
+        // Botón Vista Global Premium con micro-bounce
         Surface(
             onClick = onGlobal,
-            modifier = Modifier.size(52.dp).shadow(4.dp, RoundedCornerShape(16.dp)),
+            modifier = Modifier
+                .size(52.dp)
+                .graphicsLayer {
+                    scaleX = globalScale
+                    scaleY = globalScale
+                }
+                .shadow(if (isGlobalPressed) 2.dp else 4.dp, RoundedCornerShape(16.dp)),
             shape = RoundedCornerShape(16.dp),
+            interactionSource = globalInteraction,
             color = if (esVistaGlobal) com.gruposanangel.delivery.ui.theme.DelisaRed else MaterialTheme.colorScheme.surface,
             border = if (!esVistaGlobal) BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)) else null
         ) {
@@ -384,56 +438,86 @@ fun AdminInventoryHeader(
 
 @Composable
 fun TabSelectorInventario(seleccionado: Boolean, label: String, onToggle: (Boolean) -> Unit) {
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
             .padding(4.dp)
     ) {
-        val interactionSourceLeft = remember { MutableInteractionSource() }
-        val interactionSourceRight = remember { MutableInteractionSource() }
-        
+        val tabWidth = this.maxWidth / 2
+
+        // 🚀 Desplazamiento físico continuo del pill activo
+        val pillOffset by animateDpAsState(
+            targetValue = if (!seleccionado) 0.dp else tabWidth,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMedium
+            ),
+            label = "tabPillOffset"
+        )
+
+        val leftTextColor by animateColorAsState(
+            targetValue = if (!seleccionado) com.gruposanangel.delivery.ui.theme.DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant,
+            animationSpec = tween(150),
+            label = "leftTextColor"
+        )
+        val rightTextColor by animateColorAsState(
+            targetValue = if (seleccionado) com.gruposanangel.delivery.ui.theme.DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant,
+            animationSpec = tween(150),
+            label = "rightTextColor"
+        )
+
+        // Pill indicador sólido que se desliza limpiamente sin transparencias
         Box(
             modifier = Modifier
-                .weight(1f)
+                .offset(x = pillOffset)
+                .width(tabWidth)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (!seleccionado) MaterialTheme.colorScheme.surface else Color.Transparent)
-                .clickable(
-                    interactionSource = interactionSourceLeft,
-                    indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
-                    onClick = { onToggle(false) }
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                label,
-                fontSize = 12.sp, 
-                fontWeight = if (!seleccionado) FontWeight.ExtraBold else FontWeight.Bold, 
-                color = if (!seleccionado) com.gruposanangel.delivery.ui.theme.DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (seleccionado) MaterialTheme.colorScheme.surface else Color.Transparent)
-                .clickable(
-                    interactionSource = interactionSourceRight,
-                    indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
-                    onClick = { onToggle(true) }
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                "DEVOLUCIONES", 
-                fontSize = 12.sp, 
-                fontWeight = if (seleccionado) FontWeight.ExtraBold else FontWeight.Bold, 
-                color = if (seleccionado) com.gruposanangel.delivery.ui.theme.DelisaRed else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+                .shadow(2.dp, RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+        )
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
+                        onClick = { onToggle(false) }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    fontWeight = if (!seleccionado) FontWeight.ExtraBold else FontWeight.Bold,
+                    color = leftTextColor
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.1f)),
+                        onClick = { onToggle(true) }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "DEVOLUCIONES",
+                    fontSize = 12.sp,
+                    fontWeight = if (seleccionado) FontWeight.ExtraBold else FontWeight.Bold,
+                    color = rightTextColor
+                )
+            }
         }
     }
 }
@@ -447,12 +531,51 @@ fun ResumenInventario(
     titulo: String = "MI INVENTARIO"
 ) {
     val nf = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX"))
+
+    // ✨ Destello de brillo continuo transversal (Sheen Shimmer)
+    val sheenTransition = rememberInfiniteTransition(label = "inventarioSheenTransition")
+    val sheenOffset by sheenTransition.animateFloat(
+        initialValue = -0.6f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(3200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inventarioSheenOffset"
+    )
+
     Card(
         shape = RoundedCornerShape(24.dp), 
         colors = CardDefaults.cardColors(containerColor = com.gruposanangel.delivery.ui.theme.DelisaRed), 
         modifier = Modifier.fillMaxWidth().shadow(4.dp, RoundedCornerShape(24.dp))
     ) {
-        Box(modifier = Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(com.gruposanangel.delivery.ui.theme.DelisaRed, com.gruposanangel.delivery.ui.theme.DelisaRedDark))).padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            com.gruposanangel.delivery.ui.theme.DelisaRed, 
+                            com.gruposanangel.delivery.ui.theme.DelisaRedDark
+                        )
+                    )
+                )
+                .drawBehind {
+                    val sheenBrush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.10f),
+                            Color.White.copy(alpha = 0.22f),
+                            Color.White.copy(alpha = 0.10f),
+                            Color.Transparent
+                        ),
+                        startX = size.width * (sheenOffset - 0.35f),
+                        endX = size.width * (sheenOffset + 0.35f)
+                    )
+                    drawRect(brush = sheenBrush)
+                }
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
             Column {
                 Text(titulo.uppercase(), color = Color.White.copy(0.8f), fontSize = 10.sp, fontWeight = FontWeight.Black)
                 Spacer(Modifier.height(4.dp))
@@ -461,15 +584,62 @@ fun ResumenInventario(
                     modifier = Modifier.fillMaxWidth(), 
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 1. TOTAL PIEZAS (Izquierda - Ocupa el 50% del espacio sobrante)
+                    // 1. TOTAL PIEZAS (Izquierda - Con Odómetro Numérico)
                     Column(modifier = Modifier.weight(1f)) {
                         Text("TOTAL PIEZAS", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        Text("$totalProductos", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                        AnimatedContent(
+                            targetState = totalProductos,
+                            transitionSpec = {
+                                if (targetState > initialState) {
+                                    (slideInVertically { height -> height } + fadeIn()).togetherWith(
+                                        slideOutVertically { height -> -height } + fadeOut()
+                                    )
+                                } else {
+                                    (slideInVertically { height -> -height } + fadeIn()).togetherWith(
+                                        slideOutVertically { height -> height } + fadeOut()
+                                    )
+                                }
+                            },
+                            label = "odometerTotalPiezas"
+                        ) { piezas ->
+                            Text("$piezas", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                        }
                     }
 
-                    // 2. BOTÓN NOTIFICACIONES (Centro Absoluto)
+                    // 2. BOTÓN NOTIFICACIONES (Centro Absoluto con Micro-bounce & Pulso)
+                    val notifInteractionSource = remember { MutableInteractionSource() }
+                    val isNotifPressed by notifInteractionSource.collectIsPressedAsState()
+                    val notifScale by animateFloatAsState(
+                        targetValue = if (isNotifPressed) 0.88f else 1f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessMedium
+                        ),
+                        label = "notifScaleAnim"
+                    )
+
+                    val badgeTransition = rememberInfiniteTransition(label = "badgePulse")
+                    val badgeScale by if (notificacionesCount > 0) {
+                        badgeTransition.animateFloat(
+                            initialValue = 1f,
+                            targetValue = 1.15f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(1200, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "badgeScaleAnim"
+                        )
+                    } else {
+                        remember { mutableFloatStateOf(1f) }
+                    }
+
                     Box(
-                        modifier = Modifier.wrapContentWidth(),
+                        modifier = Modifier
+                            .wrapContentWidth()
+                            .graphicsLayer {
+                                scaleX = notifScale
+                                scaleY = notifScale
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         FloatingActionButton(
@@ -478,7 +648,8 @@ fun ResumenInventario(
                             contentColor = com.gruposanangel.delivery.ui.theme.DelisaRed, 
                             shape = CircleShape, 
                             modifier = Modifier.size(46.dp),
-                            elevation = FloatingActionButtonDefaults.elevation(4.dp)
+                            elevation = FloatingActionButtonDefaults.elevation(4.dp),
+                            interactionSource = notifInteractionSource
                         ) {
                             Icon(Icons.Default.Notifications, null, modifier = Modifier.size(24.dp))
                         }
@@ -488,15 +659,19 @@ fun ResumenInventario(
                                 shape = CircleShape,
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .offset(x = 4.dp, y = (-4).dp) // 🔥 Ajustado para que sobresalga un poco más
-                                    .size(22.dp), // 🔥 Ligeramente más grande
-                                border = BorderStroke(2.dp, Color.White) // 🔥 Borde blanco para máximo contraste sobre rojo
+                                    .offset(x = 4.dp, y = (-4).dp)
+                                    .size(22.dp)
+                                    .graphicsLayer {
+                                        scaleX = badgeScale
+                                        scaleY = badgeScale
+                                    },
+                                border = BorderStroke(2.dp, Color.White)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = if (notificacionesCount > 99) "99+" else notificacionesCount.toString(), 
                                         color = Color.White, 
-                                        fontSize = 9.sp, // 🔥 Ajustado para que quepa bien
+                                        fontSize = 9.sp,
                                         fontWeight = FontWeight.Black
                                     )
                                 }
@@ -504,19 +679,35 @@ fun ResumenInventario(
                         }
                     }
 
-                    // 3. VALOR TOTAL (Derecha - Ocupa el 50% del espacio sobrante)
+                    // 3. VALOR TOTAL (Derecha - Con Odómetro Numérico)
                     Column(
                         modifier = Modifier.weight(1f),
                         horizontalAlignment = Alignment.End
                     ) {
                         Text("VALOR TOTAL", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = nf.format(valorTotal), 
-                            color = Color.White, 
-                            fontSize = 18.sp, 
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1
-                        )
+                        AnimatedContent(
+                            targetState = valorTotal,
+                            transitionSpec = {
+                                if (targetState > initialState) {
+                                    (slideInVertically { height -> height } + fadeIn()).togetherWith(
+                                        slideOutVertically { height -> -height } + fadeOut()
+                                    )
+                                } else {
+                                    (slideInVertically { height -> -height } + fadeIn()).togetherWith(
+                                        slideOutVertically { height -> height } + fadeOut()
+                                    )
+                                }
+                            },
+                            label = "odometerValorTotal"
+                        ) { valor ->
+                            Text(
+                                text = nf.format(valor), 
+                                color = Color.White, 
+                                fontSize = 18.sp, 
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -525,16 +716,49 @@ fun ResumenInventario(
 }
 
 @Composable
-fun ItemProductoInventario(producto: Plantilla_Producto, esDanado: Boolean = false) {
+fun ItemProductoInventario(
+    producto: Plantilla_Producto, 
+    esDanado: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     val totalProducto = producto.cantidad * producto.precio
     val nf = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX"))
+    
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    
+    // 🎛️ Touch-pop elástico táctil basado en Pantalla_Ruta
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.98f else 1f,
+        animationSpec = spring(dampingRatio = 0.5f),
+        label = "itemProdScale"
+    )
+
+    val sinStock = producto.cantidad <= 0
+
     Card(
-        shape = RoundedCornerShape(20.dp), 
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(if (isPressed) 2.dp else 4.dp, RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.12f)),
+                onClick = {}
+            ),
+        shape = RoundedCornerShape(24.dp), 
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), 
-        modifier = Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(20.dp)),
-        border = if (esDanado) BorderStroke(1.dp, com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.2f)) else null
+        border = when {
+            esDanado -> BorderStroke(1.dp, com.gruposanangel.delivery.ui.theme.DelisaRed.copy(alpha = 0.3f))
+            sinStock -> BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.3f))
+            else -> null
+        }
     ) {
-        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(contentAlignment = Alignment.BottomEnd) {
                 AsyncImage(model = producto.imagenUrl, placeholder = painterResource(R.drawable.repartidor), error = painterResource(R.drawable.repartidor), contentDescription = producto.nombre, contentScale = ContentScale.Crop, modifier = Modifier.size(75.dp).clip(RoundedCornerShape(16.dp)))
                 if (esDanado) {

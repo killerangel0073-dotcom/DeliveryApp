@@ -63,10 +63,8 @@ dependencies {
     implementation("com.google.firebase:firebase-functions-ktx")
     implementation("com.google.firebase:firebase-messaging-ktx") // 👈 FCM
 
-
-
-    implementation("com.google.firebase:firebase-appcheck-debug")
-    implementation("com.google.firebase:firebase-appcheck-playintegrity")
+    // Nota: No incluir firebase-appcheck-* cuando la app se distribuye como APK directo fuera de Google Play,
+    // ya que DebugAppCheckProvider rechaza cada teléfono no registrado manualmente y PlayIntegrity exige Play Store.
 
 
 

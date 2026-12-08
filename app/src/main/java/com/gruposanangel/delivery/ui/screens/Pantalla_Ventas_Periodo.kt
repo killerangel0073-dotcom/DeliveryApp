@@ -320,42 +320,21 @@ fun PantallaVentaPeriodo(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DatePickerDialogMaterial3(
     initialDate: Date,
     onDateSelected: (Date) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialDate.time)
-    val isDark = ThemeConfig.isActuallyDark
-
-    DeliveryTheme(darkTheme = isDark) {
-        DatePickerDialog(
-            onDismissRequest = onDismiss,
-            confirmButton = {
-                TextButton(onClick = {
-                    pickerState.selectedDateMillis?.let { onDateSelected(Date(it)) }
-                }) { Text("ACEPTAR", fontWeight = FontWeight.Bold, color = DelisaRed) }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) { Text("CANCELAR", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            }
-        ) {
-            DatePicker(
-                state = pickerState,
-                colors = DatePickerDefaults.colors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                    headlineContentColor = DelisaRed,
-                    selectedDayContainerColor = DelisaRed,
-                    selectedDayContentColor = Color.White,
-                    todayDateBorderColor = DelisaRed,
-                    todayContentColor = DelisaRed
-                )
-            )
+    com.gruposanangel.delivery.ui.components.DelisaSingleDatePickerSheet(
+        show = true,
+        onDismissRequest = onDismiss,
+        initialDateMillis = initialDate.time,
+        titulo = "SELECCIONAR FECHA",
+        onDateSelected = { ms ->
+            onDateSelected(Date(ms))
         }
-    }
+    )
 }
 
 @Preview(showBackground = true, showSystemUi = true)

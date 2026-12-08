@@ -121,6 +121,94 @@ fun Modifier.delisaGlowBorder(
     }
 }
 
+/**
+ * Borde luminoso estilo IA con luz giratoria en espectro neón y halo exterior pulsante.
+ * Reemplaza los spinners tradicionales por un efecto tecnológico similar a [delisaGlowBorder].
+ */
+fun Modifier.aiEnergyGlowBorder(
+    enabled: Boolean,
+    colors: List<Color> = listOf(
+        Color(0xFF6C63FF), // Índigo suave IA
+        Color(0xFF4FC3F7), // Azul celeste suave
+        Color(0xFFB39DDB), // Lavanda suave
+        Color.White,       // Destello sutil
+        Color(0xFF6C63FF)
+    ),
+    haloColor: Color = Color(0xFF6C63FF),
+    shape: Shape = RoundedCornerShape(12.dp),
+    borderWidth: Dp = 1.8.dp,
+    glowRadius: Dp = 8.dp,
+    rotationDurationMs: Int = 1600,
+    minHaloAlpha: Float = 0.16f,
+    maxHaloAlpha: Float = 0.52f
+): Modifier = composed {
+    if (!enabled || colors.size < 2) return@composed this
+
+    val infiniteTransition = rememberInfiniteTransition(label = "aiEnergyGlow")
+
+    val angle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(rotationDurationMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "aiGlowAngle"
+    )
+
+    val haloAlpha by infiniteTransition.animateFloat(
+        initialValue = minHaloAlpha,
+        targetValue = maxHaloAlpha,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "aiGlowHaloAlpha"
+    )
+
+    this.drawWithContent {
+        val shadowColorArgb = haloColor.copy(alpha = haloAlpha).toArgb()
+        val transparentArgb = Color.Transparent.toArgb()
+
+        drawIntoCanvas { canvas ->
+            val shadowPaint = Paint().asFrameworkPaint().apply {
+                color = transparentArgb
+                setShadowLayer(glowRadius.toPx(), 0f, 0f, shadowColorArgb)
+            }
+            val outline = shape.createOutline(size, layoutDirection, this)
+            val path = when (outline) {
+                is Outline.Rectangle -> Path().apply { addRect(outline.rect) }
+                is Outline.Rounded -> Path().apply { addRoundRect(outline.roundRect) }
+                is Outline.Generic -> outline.path
+            }
+            canvas.nativeCanvas.drawPath(path.asAndroidPath(), shadowPaint)
+        }
+
+        drawContent()
+
+        drawIntoCanvas { canvas ->
+            val shader = android.graphics.SweepGradient(
+                center.x,
+                center.y,
+                colors.map { it.toArgb() }.toIntArray(),
+                null
+            )
+            val matrix = android.graphics.Matrix()
+            matrix.postRotate(angle, center.x, center.y)
+            shader.setLocalMatrix(matrix)
+
+            val borderPaint = Paint().apply {
+                this.shader = shader
+                this.style = PaintingStyle.Stroke
+                this.strokeWidth = borderWidth.toPx()
+                this.isAntiAlias = true
+            }
+            val outline = shape.createOutline(size, layoutDirection, this)
+            canvas.drawOutline(outline, borderPaint)
+        }
+    }
+}
+
 @Composable
 fun DelisaLogoPulse() {
     val infiniteTransition = rememberInfiniteTransition(label = "logoPulse")

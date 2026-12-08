@@ -25,5 +25,11 @@ data class TicketVentaCompleto(
     val estado: String = "pagada",
     val motivoCancelacion: String? = null,
     val motivoVisita: String? = null,
-    val origenDatos: String = "NUBE" // 🔥 Nuevo: "LOCAL" o "NUBE"
+    val origenDatos: String = "NUBE", // 🔥 Nuevo: "LOCAL" o "NUBE"
+    val distanciaAlClienteMetros: Float = -1f,
+    val precisionGpsMetros: Float = -1f,
+    val tiempoPermanenciaSeg: Long = 0L,
+    val horaLlegadaLocal: Long = 0L,
+    val origenValidacion: String = "NO_VERIFICADO",
+    val alertaMockGps: Boolean = false
 ) : Parcelable

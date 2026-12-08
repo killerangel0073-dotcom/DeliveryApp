@@ -3,11 +3,20 @@ package com.gruposanangel.delivery.data
 import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+
+data class AlmacenesCargasResult(
+    val bodegas: List<String> = emptyList(),
+    val almacenesVendedores: List<String> = emptyList(),
+    val exito: Boolean = false
+)
 
 /**
  * Fuente de datos centralizada para Firebase en Delisa Botanas.
@@ -184,6 +193,153 @@ class FirebaseDataSource {
         } catch (e: Exception) {
             Log.e("FirebaseDataSource", "Error obteniendo lista de almacenes", e)
             emptyList()
+        }
+    }
+
+    /**
+     * Obtiene los almacenes disponibles para la pantalla de cargas:
+     * - Bodegas regionales (para compras/origen).
+     * - Almacenes de vendedor únicamente si tienen un vendedor activo asignado.
+     */
+    suspend fun obtenerAlmacenesParaCargas(): AlmacenesCargasResult {
+        return try {
+            coroutineScope {
+                val almacenesDeferred = async { firestore.collection("almacenes").get().await() }
+                val rutasDeferred = async { firestore.collection("rutas").get().await() }
+                val usersDeferred = async { firestore.collection("users").get().await() }
+
+                val almacenesSnap = almacenesDeferred.await()
+                val rutasSnap = rutasDeferred.await()
+                val usersSnap = usersDeferred.await()
+
+                val ahora = System.currentTimeMillis()
+
+                // 1. Filtrar usuarios activos (no dados de baja ni suspendidos)
+                val usuariosActivos = usersSnap.documents.filter { doc ->
+                    val activo = doc.getBoolean("activo") ?: true
+                    val status = doc.getString("status") ?: "ACTIVO"
+                    activo &&
+                        !status.equals("BAJA", ignoreCase = true) &&
+                        !status.equals("SUSPENDIDO", ignoreCase = true)
+                }
+
+                val usuariosActivosIds = mutableSetOf<String>()
+                usuariosActivos.forEach { doc ->
+                    usuariosActivosIds.add(doc.id)
+                    doc.getString("uid")?.trim()?.takeIf { it.isNotEmpty() }?.let { usuariosActivosIds.add(it) }
+                }
+
+                // 2. Determinar todos los almacenes con vendedor activo asignado
+                val almacenesConVendedor = mutableSetOf<String>()
+
+                // 2a. Relación por rutas (vendedorAsignado, user.rutaAsignada o coberturaActiva vigente)
+                for (rutaDoc in rutasSnap.documents) {
+                    val rutaActiva = rutaDoc.getBoolean("activo") ?: true
+                    if (!rutaActiva) continue
+
+                    val rutaId = rutaDoc.id
+                    val rutaNombre = rutaDoc.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() } ?: rutaId
+
+                    val almacenesDeRuta = mutableSetOf<String>()
+                    when (val a = rutaDoc.get("almacenAsignado")) {
+                        is DocumentReference -> if (a.id.isNotBlank()) almacenesDeRuta.add(a.id.trim())
+                        is String -> if (a.isNotBlank()) almacenesDeRuta.add(a.trim())
+                    }
+                    rutaDoc.getString("almacenNombre")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        almacenesDeRuta.add(it)
+                    }
+
+                    if (almacenesDeRuta.isEmpty()) continue
+
+                    val vendIdDirecto = when (val v = rutaDoc.get("vendedorAsignado")) {
+                        is DocumentReference -> v.id.trim().takeIf { it.isNotEmpty() }
+                        is String -> v.trim().takeIf { it.isNotEmpty() }
+                        else -> null
+                    }
+                    val tieneVendedorDirecto = vendIdDirecto != null && usuariosActivosIds.contains(vendIdDirecto)
+
+                    val tieneVendedorEnUsers = usuariosActivos.any { uDoc ->
+                        val uRutaId = when (val r = uDoc.get("rutaAsignada")) {
+                            is DocumentReference -> r.id.trim().takeIf { it.isNotEmpty() }
+                            is String -> r.trim().takeIf { it.isNotEmpty() }
+                            else -> null
+                        }
+                        uRutaId != null && (uRutaId == rutaId || uRutaId.equals(rutaNombre, ignoreCase = true))
+                    }
+
+                    val tieneCoberturaEnRuta = usuariosActivos.any { uDoc ->
+                        val cob = uDoc.get("coberturaActiva") as? Map<*, *> ?: return@any false
+                        val exp = (cob["expiracion"] as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
+                        if (exp <= ahora) return@any false
+                        val cobRutaId = when (val r = cob["rutaId"]) {
+                            is DocumentReference -> r.id.trim().takeIf { it.isNotEmpty() }
+                            is String -> r.trim().takeIf { it.isNotEmpty() }
+                            else -> null
+                        }
+                        cobRutaId != null && (cobRutaId == rutaId || cobRutaId.equals(rutaNombre, ignoreCase = true))
+                    }
+
+                    if (tieneVendedorDirecto || tieneVendedorEnUsers || tieneCoberturaEnRuta) {
+                        almacenesConVendedor.addAll(almacenesDeRuta)
+                    }
+                }
+
+                // 2b. Asignaciones directas en documentos de usuarios activos
+                for (uDoc in usuariosActivos) {
+                    when (val alm = uDoc.get("almacenAsignado")) {
+                        is DocumentReference -> if (alm.id.isNotBlank()) almacenesConVendedor.add(alm.id.trim())
+                        is String -> if (alm.isNotBlank()) almacenesConVendedor.add(alm.trim())
+                    }
+                    (uDoc.get("almacenesAdicionales") as? List<*>)?.forEach { item ->
+                        (item as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { almacenesConVendedor.add(it) }
+                    }
+                    val cob = uDoc.get("coberturaActiva") as? Map<*, *>
+                    val exp = (cob?.get("expiracion") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
+                    if (exp > ahora) {
+                        (cob?.get("almacenes") as? List<*>)?.forEach { item ->
+                            (item as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { almacenesConVendedor.add(it) }
+                        }
+                    }
+                }
+
+                val almacenesConVendedorLower = almacenesConVendedor.map { it.lowercase() }.toSet()
+
+                // 3. Clasificar los almacenes activos
+                val bodegas = mutableListOf<String>()
+                val almacenesVendedores = mutableListOf<String>()
+
+                for (doc in almacenesSnap.documents) {
+                    val activo = doc.getBoolean("activo") ?: true
+                    if (!activo) continue
+
+                    val id = doc.id
+                    if (id == "Compra Producto") continue
+
+                    val nombre = doc.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                    val tipo = doc.getString("tipo")?.trim()?.uppercase()
+                    val tieneVendedor = id.lowercase() in almacenesConVendedorLower ||
+                        nombre.lowercase() in almacenesConVendedorLower
+
+                    val esBodega = tipo == "BODEGA_REGIONAL" ||
+                        id.equals("Almacen Huasteca", ignoreCase = true) ||
+                        nombre.equals("Almacen Huasteca", ignoreCase = true)
+
+                    if (esBodega) {
+                        bodegas.add(id)
+                    } else if (tieneVendedor) {
+                        almacenesVendedores.add(id)
+                    }
+                }
+
+                AlmacenesCargasResult(
+                    bodegas = bodegas.distinct().sorted(),
+                    almacenesVendedores = almacenesVendedores.distinct().sorted(),
+                    exito = true
+                )
+            }
+        } catch (e: Exception) {
+            Log.e("FirebaseDataSource", "Error obteniendo almacenes para cargas", e)
+            AlmacenesCargasResult(exito = false)
         }
     }
 

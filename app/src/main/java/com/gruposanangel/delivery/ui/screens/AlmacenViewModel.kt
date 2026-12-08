@@ -25,7 +25,7 @@ data class AlmacenUiState(
     val rutaToAlmacen: Map<String, String> = emptyMap(),
     val rutaToClientesId: Map<String, String> = emptyMap(), // 🔥 Nuevo: Mapeo para UI sin cambiar Room
     val tiposDisponibles: List<String> = listOf("ALMACEN VEHICULAR", "BODEGA_REGIONAL"),
-    val isLoading: Boolean = false,
+    val isLoading: Boolean = true,
     val error: String? = null
 )
 
@@ -198,24 +198,45 @@ class AlmacenViewModel : ViewModel() {
         }
     }
 
-    fun editarAlmacen(nombreAnterior: String, nuevoNombre: String, onSuccess: () -> Unit) {
+    fun editarAlmacen(
+        nombreAnterior: String,
+        nuevoNombre: String,
+        nuevoTipo: String? = null,
+        onSuccess: () -> Unit
+    ) {
         viewModelScope.launch {
             try {
-                // Firestore no permite renombrar documentos. Debemos crear uno nuevo y borrar el anterior.
-                // OJO: Esto es peligroso si hay muchas referencias, pero para esta app parece que se usa el nombre como ID.
-                db.runTransaction { transaction ->
-                    val oldRef = db.collection("almacenes").document(nombreAnterior)
-                    val newRef = db.collection("almacenes").document(nuevoNombre)
-                    
-                    transaction.set(newRef, mapOf("nombre" to nuevoNombre))
-                    transaction.delete(oldRef)
-                }.await()
-                
+                if (nombreAnterior == nuevoNombre) {
+                    if (nuevoTipo != null) {
+                        db.collection("almacenes").document(nombreAnterior)
+                            .update("tipo", nuevoTipo)
+                            .await()
+                    }
+                } else {
+                    // Firestore no permite renombrar documentos: copiamos todos los campos existentes y borramos el anterior.
+                    db.runTransaction { transaction ->
+                        val oldRef = db.collection("almacenes").document(nombreAnterior)
+                        val newRef = db.collection("almacenes").document(nuevoNombre)
+                        val oldDoc = transaction.get(oldRef)
+                        val currentData = oldDoc.data?.toMutableMap() ?: mutableMapOf()
+                        currentData["nombre"] = nuevoNombre
+                        if (nuevoTipo != null) {
+                            currentData["tipo"] = nuevoTipo
+                        }
+                        transaction.set(newRef, currentData)
+                        transaction.delete(oldRef)
+                    }.await()
+                }
+
                 cargarAlmacenes()
                 onSuccess()
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = e.message) }
             }
         }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
     }
 }

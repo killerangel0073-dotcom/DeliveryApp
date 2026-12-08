@@ -16,6 +16,7 @@ data class GestionRutasUiState(
     val isLoading: Boolean = true, // 🔥 Empezar en true para evitar parpadeo inicial
     val rutas: List<RutaEntity> = emptyList(),
     val clientesDisponibles: List<ClienteEntity> = emptyList(),
+    val clientesSinRuta: List<ClienteEntity> = emptyList(),
     val selectedRutaBase: String? = null,
     val selectedDay: String? = null,
     val selectedWeek: String? = null,
@@ -24,6 +25,7 @@ data class GestionRutasUiState(
     val esRutaExistente: Boolean = false,
     val searchQuery: String = "",
     val searchResetTrigger: Long = 0, // 🔥 Gatillo para limpiar el buscador local en la UI
+    val itinerarioLoadVersion: Long = 0L, // 🔥 Gatillo para subir la lista y re-encuadrar mapa al cambiar ruta/día/ciclo
     val error: String? = null,
     val successMessage: String? = null
 )
@@ -67,31 +69,49 @@ class GestionRutasViewModel(
                 rutaSeleccionadaFlow
             ) { rutas, clientes, query, selectedRuta ->
                 withContext(Dispatchers.Default) {
+                    val q = query.trim().lowercase()
+                    val coincideBusqueda: (ClienteEntity) -> Boolean = { c ->
+                        q.isEmpty() ||
+                            c.nombreNegocio.trim().lowercase().contains(q) ||
+                            c.nombreDueno.trim().lowercase().contains(q)
+                    }
+
                     val filtradosPorRuta = if (selectedRuta == null) {
                         clientes
                     } else {
                         clientes.filter { it.rutaId == selectedRuta }
                     }
 
-                    val filtrados = if (query.isBlank()) {
-                        filtradosPorRuta
-                    } else {
-                        val q = query.trim().lowercase()
-                        filtradosPorRuta.filter { 
-                            it.nombreNegocio.trim().lowercase().contains(q) || 
-                            it.nombreDueno.trim().lowercase().contains(q) 
-                        }
+                    val filtrados = filtradosPorRuta.filter(coincideBusqueda)
+
+                    // Clientes sin itinerario asignado dentro de la ruta seleccionada (o global si no hay ruta)
+                    val sinRuta = filtrados.filter { c ->
+                        c.itinerarios.isNullOrEmpty()
                     }
-                    
-                    Triple(rutas, filtrados, query)
+
+                    Triple(Pair(rutas, filtrados), Pair(sinRuta, query), selectedRuta)
                 }
-            }.collect { (rutas, filtrados, query) ->
-                _uiState.update { it.copy(
-                    rutas = rutas,
-                    clientesDisponibles = filtrados,
-                    searchQuery = query,
-                    isLoading = false // ✅ Finaliza la carga inicial
-                ) }
+            }.let { flow ->
+                var primeraEmision = true
+                var ultimaRutaEmitida: String? = null
+                var ultimaQueryEmitida = ""
+                flow.collect { (rutasYFiltrados, sinRutaYQuery, rutaEmitida) ->
+                    val (rutas, filtrados) = rutasYFiltrados
+                    val (sinRuta, query) = sinRutaYQuery
+                    val cambioFiltroPrincipal = !primeraEmision && (rutaEmitida != ultimaRutaEmitida || query != ultimaQueryEmitida)
+                    primeraEmision = false
+                    ultimaRutaEmitida = rutaEmitida
+                    ultimaQueryEmitida = query
+                    val itinerarioEnCurso = cargarItinerarioJob?.isActive == true
+                    _uiState.update { it.copy(
+                        rutas = rutas,
+                        clientesDisponibles = filtrados,
+                        clientesSinRuta = sinRuta,
+                        searchQuery = query,
+                        itinerarioLoadVersion = if (cambioFiltroPrincipal) it.itinerarioLoadVersion + 1 else it.itinerarioLoadVersion,
+                        isLoading = if (itinerarioEnCurso) it.isLoading else false
+                    ) }
+                }
             }
         }
     }
@@ -107,6 +127,8 @@ class GestionRutasViewModel(
         }
     }
 
+    private var cargarItinerarioJob: kotlinx.coroutines.Job? = null
+
     fun setRutaBase(ruta: String) {
         _uiState.update { state ->
             val nuevaSeleccion = state.selectedClientIds.filter { id ->
@@ -115,23 +137,46 @@ class GestionRutasViewModel(
 
             state.copy(
                 selectedRutaBase = ruta,
-                selectedClientIds = nuevaSeleccion
-            ) 
+                selectedClientIds = nuevaSeleccion,
+                itinerarioLoadVersion = state.itinerarioLoadVersion + 1
+            )
         }
         val s = _uiState.value
         actualizarClientesEnRuta(ruta, s.selectedDay, s.selectedWeek)
     }
 
     fun setDay(day: String) {
-        _uiState.update { it.copy(selectedDay = day) }
+        _uiState.update {
+            it.copy(
+                selectedDay = day,
+                itinerarioLoadVersion = it.itinerarioLoadVersion + 1
+            )
+        }
         val s = _uiState.value
         actualizarClientesEnRuta(s.selectedRutaBase, day, s.selectedWeek)
     }
 
     fun setWeek(week: String) {
-        _uiState.update { it.copy(selectedWeek = week) }
+        _uiState.update {
+            it.copy(
+                selectedWeek = week,
+                itinerarioLoadVersion = it.itinerarioLoadVersion + 1
+            )
+        }
         val s = _uiState.value
         actualizarClientesEnRuta(s.selectedRutaBase, s.selectedDay, week)
+    }
+
+    fun seleccionarItinerario(ruta: String, day: String, week: String) {
+        _uiState.update {
+            it.copy(
+                selectedRutaBase = ruta,
+                selectedDay = day,
+                selectedWeek = week,
+                itinerarioLoadVersion = it.itinerarioLoadVersion + 1
+            )
+        }
+        actualizarClientesEnRuta(ruta, day, week)
     }
 
     /**
@@ -159,7 +204,8 @@ class GestionRutasViewModel(
                 selectedDay = nuevoDia ?: state.selectedDay,
                 selectedWeek = nuevaSemana ?: state.selectedWeek,
                 selectedClientIds = nuevaSeleccion,
-                esRutaExistente = false
+                esRutaExistente = false,
+                itinerarioLoadVersion = state.itinerarioLoadVersion + 1
             )
         }
     }
@@ -170,7 +216,8 @@ class GestionRutasViewModel(
         // Generamos el ID compuesto: Ruta1_Lun_A (Ahora usando A/B directamente)
         val itinerarioId = "${rb.replace(" ", "")}_${sd}_${sw}"
         
-        viewModelScope.launch {
+        cargarItinerarioJob?.cancel()
+        cargarItinerarioJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val itinerario = repositoryRuta.obtenerItinerario(itinerarioId)
             
@@ -179,7 +226,8 @@ class GestionRutasViewModel(
             _uiState.update { it.copy(
                 selectedClientIds = ids,
                 esRutaExistente = itinerario != null,
-                isLoading = false
+                isLoading = false,
+                itinerarioLoadVersion = it.itinerarioLoadVersion + 1
             ) }
         }
     }
@@ -254,7 +302,8 @@ class GestionRutasViewModel(
                 selectedClientIds = emptySet(),
                 esRutaExistente = false,
                 searchQuery = "",
-                searchResetTrigger = state.searchResetTrigger + 1
+                searchResetTrigger = state.searchResetTrigger + 1,
+                itinerarioLoadVersion = state.itinerarioLoadVersion + 1
             )
         }
     }

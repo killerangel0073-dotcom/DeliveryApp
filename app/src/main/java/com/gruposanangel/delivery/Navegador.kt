@@ -42,7 +42,13 @@ fun Navegador(
             val screenArg = backStackEntry.arguments?.getString("screen") ?: "Inicio"
             val db = AppDatabase.getDatabase(context)
             val firebaseDataSource = FirebaseDataSource()
-            val inventarioRepo = RepositoryInventario(firebaseDataSource, db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())
+            val inventarioRepo = RepositoryInventario(
+                firebaseDataSource,
+                db.productoDao(),
+                db.VentaDao(),
+                db.movimientoInventarioDao(),
+                db.ordenTransferenciaDao()
+            )
 
             Pantalla_Principal(
                 navController = navController,
@@ -123,12 +129,19 @@ fun Navegador(
             val usuarioDao = AppDatabase.getDatabase(context).usuarioDao()
             PerfilDeUsuarioScreen(
                 navController = navController,
-                usuarioDao = usuarioDao
+                usuarioDao = usuarioDao,
+                onLogout = onLogout
             )
         }
 
-        composable("crear_cliente") {
-            CrearClienteScreen(navController, repository!!)
+        composable(
+            route = "crear_cliente?isAdminOverride={isAdminOverride}",
+            arguments = listOf(
+                navArgument("isAdminOverride") { type = NavType.StringType; nullable = true; defaultValue = null }
+            )
+        ) { backStackEntry ->
+            val isAdminOverride = backStackEntry.arguments?.getString("isAdminOverride")?.toBooleanStrictOrNull()
+            CrearClienteScreen(navController, repository!!, isAdminOverride = isAdminOverride)
         }
 
         composable(
@@ -147,6 +160,26 @@ fun Navegador(
             ListaProductosScreen(navController)
         }
 
+        composable("analitica_productos") {
+            PantallaAnaliticaProductos(navController = navController)
+        }
+
+        composable(
+            route = "historial_producto/{productoId}?nombre={nombre}",
+            arguments = listOf(
+                navArgument("productoId") { type = NavType.StringType },
+                navArgument("nombre") { type = NavType.StringType; defaultValue = ""; nullable = true }
+            )
+        ) { backStackEntry ->
+            val productoId = android.net.Uri.decode(backStackEntry.arguments?.getString("productoId") ?: "")
+            val nombre = android.net.Uri.decode(backStackEntry.arguments?.getString("nombre") ?: "")
+            PantallaHistorialProducto(
+                productoId = productoId,
+                nombreInicial = nombre,
+                navController = navController
+            )
+        }
+
         composable("RESUMEN_OPERATIVO") {
             PantallaResumenOperativo(navController)
         }
@@ -162,10 +195,11 @@ fun Navegador(
         composable("MAPA_SCREEN") {
             if (repository != null) {
                 val db = AppDatabase.getDatabase(context)
-                val repoRuta = RepositoryRuta(db.rutaDao(), db.clienteDao())
+                val repoRuta = RepositoryRuta(db.rutaDao(), db.clienteDao(), db.itinerarioDao())
                 val ventaRepo = VentaRepository(db.VentaDao(), db.productoDao())
+                val repoUsuario = RepositoryUsuario(FirebaseDataSource(), db.usuarioDao())
                 val mapaViewModel: com.gruposanangel.delivery.ui.screens.MapaViewModel = viewModel(
-                    factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta, ventaRepo)
+                    factory = com.gruposanangel.delivery.ui.screens.MapaViewModelFactory(repository, repoRuta, ventaRepo, repoUsuario)
                 )
                 com.gruposanangel.delivery.ui.screens.MapaScreen(navController = navController, viewModel = mapaViewModel)
             }
@@ -237,6 +271,10 @@ fun Navegador(
 
         composable("ADMIN_RUTAS") {
             Pantalla_Gestion_Rutas(navController)
+        }
+
+        composable("ADMIN_METAS_INTELIGENTES") {
+            PantallaMetasInteligentes(navController)
         }
 
         composable("HISTORIAL_RUTA") {
@@ -339,27 +377,6 @@ fun Navegador(
         }
 
         composable(
-            route = "historial_cliente/{clienteId}?isAdminOverride={isAdminOverride}",
-            arguments = listOf(
-                navArgument("clienteId") { type = NavType.StringType },
-                navArgument("isAdminOverride") { type = NavType.BoolType; defaultValue = true }
-            )
-        ) { backStackEntry ->
-            val clienteId = backStackEntry.arguments?.getString("clienteId") ?: ""
-            val isAdminOverride = backStackEntry.arguments?.getBoolean("isAdminOverride") ?: true
-            val db = AppDatabase.getDatabase(context)
-            val ventaRepository = VentaRepository(db.VentaDao(), db.productoDao())
-
-            VentasRoomScreen(
-                context = context,
-                navController = navController,
-                ventaRepository = ventaRepository,
-                clienteId = clienteId,
-                isAdminOverride = isAdminOverride
-            )
-        }
-
-        composable(
             route = "detalle_venta_admin/{ticketId}?mostrarAcciones={mostrarAcciones}",
             arguments = listOf(
                 navArgument("ticketId") { type = NavType.StringType },
@@ -372,20 +389,39 @@ fun Navegador(
         }
 
         composable(
-            route = "detalle_cliente/{clienteId}?origen={origen}",
+            route = "detalle_cliente/{clienteId}?origen={origen}&isAdminOverride={isAdminOverride}",
             arguments = listOf(
                 navArgument("clienteId") { type = NavType.StringType },
-                navArgument("origen") { type = NavType.StringType; defaultValue = "Clientes"; nullable = true }
+                navArgument("origen") { type = NavType.StringType; defaultValue = "Clientes"; nullable = true },
+                navArgument("isAdminOverride") { type = NavType.StringType; nullable = true; defaultValue = null }
             )
         ) { backStackEntry ->
             val clienteId = backStackEntry.arguments?.getString("clienteId") ?: ""
             val origen = backStackEntry.arguments?.getString("origen") ?: "Clientes"
+            val isAdminOverride = backStackEntry.arguments?.getString("isAdminOverride")?.toBooleanStrictOrNull()
 
             DetalleClienteScreen(
                 clienteId = clienteId,
                 navController = navController,
                 repository = repository,
-                origen = origen
+                origen = origen,
+                isAdminOverride = isAdminOverride
+            )
+        }
+
+        composable(
+            route = "historial_cliente/{clienteId}?isAdminOverride={isAdminOverride}",
+            arguments = listOf(
+                navArgument("clienteId") { type = NavType.StringType },
+                navArgument("isAdminOverride") { type = NavType.StringType; nullable = true; defaultValue = null }
+            )
+        ) { backStackEntry ->
+            val clienteId = backStackEntry.arguments?.getString("clienteId") ?: ""
+            val isAdminOverride = backStackEntry.arguments?.getString("isAdminOverride")?.toBooleanStrictOrNull()
+            PantallaHistorialCliente(
+                clienteId = clienteId,
+                navController = navController,
+                isAdminOverride = isAdminOverride
             )
         }
 
@@ -414,12 +450,12 @@ fun Navegador(
             arguments = listOf(
                 navArgument("clienteId") { type = NavType.StringType },
                 navArgument("origen") { type = NavType.StringType; defaultValue = "Clientes"; nullable = true },
-                navArgument("isAdminOverride") { type = NavType.BoolType; defaultValue = true }
+                navArgument("isAdminOverride") { type = NavType.BoolType; defaultValue = false }
             )
         ) { backStackEntry ->
             val clienteId = backStackEntry.arguments?.getString("clienteId") ?: ""
             val origen = backStackEntry.arguments?.getString("origen") ?: "Clientes"
-            val isAdminOverride = backStackEntry.arguments?.getBoolean("isAdminOverride") ?: true
+            val isAdminOverride = backStackEntry.arguments?.getBoolean("isAdminOverride") ?: false
             val db = AppDatabase.getDatabase(context)
             val firebaseDataSource = FirebaseDataSource()
             val inventarioRepo = RepositoryInventario(firebaseDataSource, db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())

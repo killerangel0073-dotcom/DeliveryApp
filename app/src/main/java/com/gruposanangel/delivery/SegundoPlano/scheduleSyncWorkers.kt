@@ -35,6 +35,11 @@ fun scheduleSyncWorkers(context: Context) {
         .setConstraints(constraints)
         .build()
 
+    val periodicLocation = PeriodicWorkRequestBuilder<LocationSyncWorker>(15, java.util.concurrent.TimeUnit.MINUTES)
+        .setConstraints(constraints)
+        .build()
+
     WorkManager.getInstance(context).enqueueUniquePeriodicWork("PeriodicClientes", ExistingPeriodicWorkPolicy.KEEP, periodicClientes)
     WorkManager.getInstance(context).enqueueUniquePeriodicWork("PeriodicVentas", ExistingPeriodicWorkPolicy.KEEP, periodicVentas)
+    WorkManager.getInstance(context).enqueueUniquePeriodicWork("PeriodicLocations", ExistingPeriodicWorkPolicy.KEEP, periodicLocation)
 }

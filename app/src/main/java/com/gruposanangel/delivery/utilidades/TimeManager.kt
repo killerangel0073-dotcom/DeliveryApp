@@ -14,6 +14,7 @@ object TimeManager {
     private const val KEY_OFFSET = "offset_relativo"
     private const val KEY_LAST_REALTIME = "ultimo_realtime"
     private const val DISCREPANCIA_MAXIMA = 300_000 // 5 minutos en ms
+    const val MIN_TIMESTAMP_VALIDO = 1704067200000L // 1 de Enero de 2024 (Timestamp de protección)
 
     private var offsetRelativo: Long = 0
     private var necesitaResincronizacion: Boolean = true
@@ -32,6 +33,7 @@ object TimeManager {
         // Si currentRealtime < ultimoRealtime, hubo un reinicio de hardware.
         if (currentRealtime < ultimoRealtime || offsetRelativo == 0L) {
             necesitaResincronizacion = true
+            offsetRelativo = 0L // 🛡️ Si el hardware se reinició, el offset previo queda invalidado
             Log.w("TimeManager", "⚠️ Resincronización requerida: Reinicio detectado o sin datos.")
         } else {
             necesitaResincronizacion = false
@@ -43,6 +45,7 @@ object TimeManager {
      * Establece la hora base real obtenida de un servidor confiable (Firebase).
      */
     fun sincronizar(serverTime: Long, context: Context) {
+        if (serverTime < MIN_TIMESTAMP_VALIDO) return
         val currentRealtime = SystemClock.elapsedRealtime()
         // Offset = Hora Atómica - Milisegundos de Hardware
         offsetRelativo = serverTime - currentRealtime
@@ -59,9 +62,19 @@ object TimeManager {
     /**
      * Retorna la hora real calculada: Tiempo de Hardware + Offset de Servidor.
      * Es inmune a cambios manuales del reloj del sistema.
+     * Si no ha sido sincronizado o los datos son inválidos, recurre al reloj del sistema.
      */
     fun getHoraReal(): Long {
-        return SystemClock.elapsedRealtime() + offsetRelativo
+        if (necesitaResincronizacion || offsetRelativo == 0L) {
+            return System.currentTimeMillis()
+        }
+        val horaCalculada = SystemClock.elapsedRealtime() + offsetRelativo
+        val systemNow = System.currentTimeMillis()
+        // Salvaguarda: si la hora calculada es anterior al 2024 o tiene una desviación absurda (> 7 días), usar reloj del sistema
+        if (horaCalculada < MIN_TIMESTAMP_VALIDO || Math.abs(horaCalculada - systemNow) > 86400000L * 7) {
+            return systemNow
+        }
+        return horaCalculada
     }
 
     /**

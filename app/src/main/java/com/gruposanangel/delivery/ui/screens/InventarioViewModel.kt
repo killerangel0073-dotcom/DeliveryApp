@@ -11,6 +11,7 @@ import com.gruposanangel.delivery.RepositoryUsuario
 import com.gruposanangel.delivery.data.RepositoryInventario
 import com.gruposanangel.delivery.data.ProductoEntity
 import com.gruposanangel.delivery.model.Plantilla_Producto
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -44,6 +45,11 @@ class InventarioViewModel(
     private val usuarioRepo: RepositoryUsuario
 ) : ViewModel() {
 
+    companion object {
+        const val PERFIL_ALL_ID = "ALL"
+        const val PERFIL_OTRAS_ID = "OTRAS_LINEAS"
+    }
+
     private val _uiState = MutableStateFlow(InventarioUiState())
     val uiState: StateFlow<InventarioUiState> = _uiState.asStateFlow()
 
@@ -58,6 +64,13 @@ class InventarioViewModel(
     private val _stockRemoto = MutableStateFlow<Map<String, Int>>(emptyMap())
     private val _stockDanadoRemoto = MutableStateFlow<Map<String, Int>>(emptyMap())
     private val _impactoDanadoLocal = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    // 🔥 PERFILES ASIGNADOS REALES DEL DUEÑO DEL ALMACÉN ACTUAL (sin TODO ni OTRAS)
+    private val _perfilesAsignados = MutableStateFlow<List<com.gruposanangel.delivery.data.PerfilVenta>>(emptyList())
+    // 🔥 PERFIL ELEGIDO EXPLÍCITAMENTE POR EL USUARIO (null = auto-seleccionar el primero disponible)
+    private val _perfilElegidoId = MutableStateFlow<String?>(null)
+    private var perfilesUsuarioActual: List<com.gruposanangel.delivery.data.PerfilVenta> = emptyList()
+    private var perfilesAuditoriaJob: Job? = null
 
     private var selectedDanadoListener: ListenerRegistration? = null
 
@@ -74,35 +87,42 @@ class InventarioViewModel(
             }
             .launchIn(viewModelScope)
 
-        // 2. Combinar Catálogo + Stock (Remoto o Local) + Perfil
+        // 2. Combinar Catálogo + Stock (Remoto o Local) + Perfiles asignados + Selección
         combine(
             _catalogo,
             _stockRemoto,
             _stockDanadoRemoto,
             _impactoDanadoLocal,
             inventarioRepo.obtenerProductosLocal(), // Para stock local de vendedores
-            _uiState.map { it.perfilSeleccionado }.distinctUntilChanged(),
+            _perfilesAsignados,
+            _perfilElegidoId,
             _uiState.map { it.almacenSeleccionado }.distinctUntilChanged(),
             _uiState.map { it.esVistaGlobal }.distinctUntilChanged()
         ) { args: Array<Any?> ->
+            @Suppress("UNCHECKED_CAST")
             val catalogo = args[0] as Map<String, ProductoEntity>
+            @Suppress("UNCHECKED_CAST")
             val stockRemoto = args[1] as Map<String, Int>
+            @Suppress("UNCHECKED_CAST")
             val stockDanadoRemoto = args[2] as Map<String, Int>
+            @Suppress("UNCHECKED_CAST")
             val impactoLocal = args[3] as Map<String, Int>
+            @Suppress("UNCHECKED_CAST")
             val stockLocal = args[4] as List<ProductoEntity>
-            val perfilActivo = args[5] as? com.gruposanangel.delivery.data.PerfilVenta
-            val almacenActual = args[6] as? String
-            val esGlobal = args[7] as Boolean
+            @Suppress("UNCHECKED_CAST")
+            val perfilesAsignados = args[5] as List<com.gruposanangel.delivery.data.PerfilVenta>
+            val perfilElegidoId = args[6] as? String
+            val almacenActual = args[7] as? String
+            val esGlobal = args[8] as Boolean
 
             if (almacenActual == null) return@combine
 
             val isAdmin = _uiState.value.isAdmin
             
-            // --- PROCESAR BUENOS ---
-            val productosFinales = if (esGlobal || (isAdmin && almacenActual != _uiState.value.rutaAsignada)) {
+            // --- 1. STOCK COMPLETO DEL ALMACÉN (Sin filtrar por línea para detectar stock residual) ---
+            val todosBuenos = if (esGlobal || (isAdmin && almacenActual != _uiState.value.rutaAsignada)) {
                 stockRemoto.mapNotNull { (prodId, cant) ->
                     val info = catalogo[prodId] ?: return@mapNotNull null
-                    if (!cumplePerfil(info.marca, info.categoria, perfilActivo)) return@mapNotNull null
                     if (almacenActual != "Almacen Huasteca" && !esGlobal && cant <= 0) return@mapNotNull null
                     Plantilla_Producto(
                         id = prodId, nombre = info.nombre, precio = info.precio, cantidad = cant,
@@ -112,7 +132,6 @@ class InventarioViewModel(
             } else {
                 stockLocal
                     .filter { it.id.contains(almacenActual) }
-                    .filter { cumplePerfil(it.marca, it.categoria, perfilActivo) }
                     .filter { 
                         val esHuasteca = almacenActual == "Almacen Huasteca"
                         if (esHuasteca) true else it.cantidadDisponible > 0
@@ -126,8 +145,7 @@ class InventarioViewModel(
                     }
             }
 
-            // --- PROCESAR DAÑADOS (Reactivo: Nube + Impacto Local) ---
-            val danadosFinales = if (esGlobal) emptyList() else {
+            val todosDanados = if (esGlobal) emptyList() else {
                 val combinedDanado = stockDanadoRemoto.toMutableMap()
                 impactoLocal.forEach { (id, cant) ->
                     combinedDanado[id] = (combinedDanado[id] ?: 0) + cant
@@ -135,13 +153,53 @@ class InventarioViewModel(
 
                 combinedDanado.mapNotNull { (prodId, cant) ->
                     val info = catalogo[prodId] ?: return@mapNotNull null
-                    if (!cumplePerfil(info.marca, info.categoria, perfilActivo)) return@mapNotNull null
                     if (almacenActual != "Almacen Huasteca" && cant <= 0) return@mapNotNull null
                     Plantilla_Producto(
                         id = prodId, nombre = info.nombre, precio = info.precio, cantidad = cant,
                         imagenUrl = info.imagenUrl ?: "", marca = info.marca, categoria = info.categoria
                     )
                 }
+            }
+
+            // --- 2. DETECTAR PRODUCTOS EN STOCK DE LÍNEAS YA NO ASIGNADAS ---
+            val tieneProductosOtrasLineas = if (esGlobal || perfilesAsignados.isEmpty()) {
+                false
+            } else {
+                (todosBuenos + todosDanados)
+                    .filter { it.cantidad > 0 }
+                    .any { prod ->
+                        perfilesAsignados.none { asignado ->
+                            cumplePerfil(prod.marca, prod.categoria, asignado)
+                        }
+                    }
+            }
+
+            // --- 3. CONSTRUIR SELECTORES DINÁMICOS ---
+            // Si solo tiene 1 línea asignada y NO tiene stock de otra línea: mostrar únicamente esa línea (sin TODO).
+            // Si tiene stock de otra línea que ya le quitaron: mostrar [TODO | <líneas> | OTRAS] para que siga viéndolo.
+            val perfilTodo = com.gruposanangel.delivery.data.PerfilVenta(PERFIL_ALL_ID, "TODO", emptyList())
+            val perfilOtras = com.gruposanangel.delivery.data.PerfilVenta(PERFIL_OTRAS_ID, "OTRAS", emptyList())
+
+            val perfilesDisponibles = when {
+                esGlobal || perfilesAsignados.isEmpty() -> listOf(perfilTodo)
+                perfilesAsignados.size == 1 && !tieneProductosOtrasLineas -> perfilesAsignados
+                else -> buildList {
+                    add(perfilTodo)
+                    addAll(perfilesAsignados)
+                    if (tieneProductosOtrasLineas) add(perfilOtras)
+                }
+            }
+
+            val perfilActivo = perfilElegidoId
+                ?.let { id -> perfilesDisponibles.find { it.id == id } }
+                ?: perfilesDisponibles.first()
+
+            // --- 4. FILTRAR PRODUCTOS SEGÚN EL SELECTOR ACTIVO ---
+            val productosFinales = todosBuenos.filter { prod ->
+                coincideConPerfilSeleccionado(prod.marca, prod.categoria, perfilActivo, perfilesAsignados)
+            }
+            val danadosFinales = todosDanados.filter { prod ->
+                coincideConPerfilSeleccionado(prod.marca, prod.categoria, perfilActivo, perfilesAsignados)
             }
 
             val ordenados = productosFinales.sortedWith(compareBy({ it.categoria }, { it.nombre }))
@@ -153,6 +211,8 @@ class InventarioViewModel(
                 productosDanados = danadosFinales.sortedWith(compareBy({ it.categoria }, { it.nombre })),
                 totalPiezas = totalPiezas,
                 valorTotal = valorTotal,
+                perfilesDisponibles = perfilesDisponibles,
+                perfilSeleccionado = perfilActivo,
                 isLoading = false 
             ) }
         }.launchIn(viewModelScope)
@@ -167,50 +227,26 @@ class InventarioViewModel(
                     val esDirectivo = p.uppercase() == "CEO" || p.uppercase() == "GERENTE GENERAL"
                     
                     val nombreAlmacen = usuario.ultimoAlmacenNombre
-                    
-                    val perfiles = mutableListOf<com.gruposanangel.delivery.data.PerfilVenta>()
-                    perfiles.add(com.gruposanangel.delivery.data.PerfilVenta("ALL", "TODO", emptyList()))
-                    
-                    try {
-                        val json = usuario.perfilesVentaJson
+                    val perfilesUsuario = parsearPerfilesJson(usuario.perfilesVentaJson)
+                    perfilesUsuarioActual = perfilesUsuario
 
-                        if (!json.isNullOrBlank()) {
-                            val array = org.json.JSONArray(json)
-                            for (i in 0 until array.length()) {
-                                val obj = array.getJSONObject(i)
-                                val filtrosArr = obj.getJSONArray("filtros")
-                                val filtros = mutableListOf<com.gruposanangel.delivery.data.FiltroPerfil>()
-                                for (j in 0 until filtrosArr.length()) {
-                                    val fObj = filtrosArr.getJSONObject(j)
-                                    val catsArr = fObj.optJSONArray("categorias")
-                                    val cats = if (catsArr != null) (0 until catsArr.length()).map { catsArr.getString(it) } else emptyList()
-                                    filtros.add(com.gruposanangel.delivery.data.FiltroPerfil(fObj.getString("marca"), cats))
-                                }
-                                perfiles.add(com.gruposanangel.delivery.data.PerfilVenta(obj.getString("id"), obj.getString("nombre"), filtros))
-                            }
-                        }
-                    } catch (e: Exception) { Log.e("InventarioVM", "Error parseando perfiles", e) }
+                    val stateActual = _uiState.value
+                    // 🛡️ REGLA DE ORO: BLOQUEO DE PERFILES PARA AUDITORÍA ADMIN
+                    // Si el Admin está viendo una unidad externa, CONGELAMOS los perfiles para no borrar los del vendedor
+                    val esAuditoriaExterna = esAdmin && !stateActual.almacenSeleccionado.isNullOrBlank() && 
+                                           stateActual.almacenSeleccionado != "VISTA GLOBAL" && 
+                                           stateActual.almacenSeleccionado != nombreAlmacen
 
-                    val perfilActualizado = if (_uiState.value.perfilSeleccionado != null) {
-                        perfiles.find { it.id == _uiState.value.perfilSeleccionado?.id } ?: perfiles.first()
-                    } else {
-                        perfiles.first()
+                    if (!esAuditoriaExterna && !stateActual.esVistaGlobal) {
+                        _perfilesAsignados.value = perfilesUsuario
                     }
 
                     _uiState.update { state ->
-                        // 🛡️ REGLA DE ORO: BLOQUEO DE PERFILES PARA AUDITORÍA ADMIN
-                        // Si el Admin está viendo una unidad externa, CONGELAMOS la interfaz para que no borre los perfiles del vendedor
-                        val esAuditoriaExterna = esAdmin && !state.almacenSeleccionado.isNullOrBlank() && 
-                                               state.almacenSeleccionado != "VISTA GLOBAL" && 
-                                               state.almacenSeleccionado != nombreAlmacen
-
                         state.copy(
                             puestoTrabajo = usuario.puestoTrabajo,
                             rutaAsignada = nombreAlmacen,
                             isAdmin = esAdmin,
-                            isLoading = if (state.almacenSeleccionado == null) true else state.isLoading,
-                            perfilesDisponibles = if (esAuditoriaExterna) state.perfilesDisponibles else perfiles,
-                            perfilSeleccionado = if (esAuditoriaExterna) state.perfilSeleccionado else perfilActualizado
+                            isLoading = if (state.almacenSeleccionado == null) true else state.isLoading
                         )
                     }
                     
@@ -243,10 +279,50 @@ class InventarioViewModel(
 
     }
 
+    private fun parsearPerfilesJson(json: String?): List<com.gruposanangel.delivery.data.PerfilVenta> {
+        if (json.isNullOrBlank()) return emptyList()
+        val resultado = mutableListOf<com.gruposanangel.delivery.data.PerfilVenta>()
+        try {
+            val array = org.json.JSONArray(json)
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val filtrosArr = obj.getJSONArray("filtros")
+                val filtros = mutableListOf<com.gruposanangel.delivery.data.FiltroPerfil>()
+                for (j in 0 until filtrosArr.length()) {
+                    val fObj = filtrosArr.getJSONObject(j)
+                    val catsArr = fObj.optJSONArray("categorias")
+                    val cats = if (catsArr != null) (0 until catsArr.length()).map { catsArr.getString(it) } else emptyList()
+                    filtros.add(com.gruposanangel.delivery.data.FiltroPerfil(fObj.getString("marca"), cats))
+                }
+                val id = obj.getString("id")
+                val nombre = obj.getString("nombre")
+                if (nombre.isNotBlank() && resultado.none { it.id == id }) {
+                    resultado.add(com.gruposanangel.delivery.data.PerfilVenta(id, nombre, filtros))
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("InventarioVM", "Error parseando perfiles", e)
+        }
+        return resultado
+    }
+
+    private fun coincideConPerfilSeleccionado(
+        marca: String,
+        categoria: String,
+        perfilActivo: com.gruposanangel.delivery.data.PerfilVenta?,
+        perfilesAsignados: List<com.gruposanangel.delivery.data.PerfilVenta>
+    ): Boolean {
+        if (perfilActivo == null || perfilActivo.id == PERFIL_ALL_ID) return true
+        if (perfilActivo.id == PERFIL_OTRAS_ID) {
+            return perfilesAsignados.none { asignado -> cumplePerfil(marca, categoria, asignado) }
+        }
+        return cumplePerfil(marca, categoria, perfilActivo)
+    }
+
     private fun cumplePerfil(marca: String, categoria: String, perfil: com.gruposanangel.delivery.data.PerfilVenta?): Boolean {
-        if (perfil == null || perfil.id == "ALL") return true
+        if (perfil == null || perfil.id == PERFIL_ALL_ID) return true
         return perfil.filtros.any { filtro ->
-            val marcaMatch = marca.trim().equals(filtro.marca.trim(), ignoreCase = true)
+            val marcaMatch = filtro.marca.isBlank() || marca.trim().equals(filtro.marca.trim(), ignoreCase = true)
             val categoriaMatch = if (filtro.categorias.isNotEmpty()) {
                 filtro.categorias.any { it.trim().equals(categoria.trim(), ignoreCase = true) }
             } else true
@@ -255,6 +331,7 @@ class InventarioViewModel(
     }
 
     fun seleccionarPerfil(perfil: com.gruposanangel.delivery.data.PerfilVenta) {
+        _perfilElegidoId.value = perfil.id
         _uiState.update { it.copy(perfilSeleccionado = perfil) }
     }
 
@@ -279,8 +356,23 @@ class InventarioViewModel(
 
     private fun cargarListaAlmacenes() {
         viewModelScope.launch {
-            var lista = inventarioRepo.obtenerListaAlmacenes()
-            lista = lista.filter { it != "Compra Producto" }
+            val result = inventarioRepo.obtenerAlmacenesParaCargas()
+            if (!result.exito) return@launch
+
+            val bodegas = result.bodegas.toMutableList()
+            if (bodegas.none { it.equals("Almacen Huasteca", ignoreCase = true) }) {
+                bodegas.add(0, "Almacen Huasteca")
+            }
+
+            val lista = (bodegas + result.almacenesVendedores)
+                .filter { it != "Compra Producto" }
+                .distinct()
+                .sortedWith(
+                    compareBy<String> { !it.equals("Almacen Huasteca", ignoreCase = true) }
+                        .thenBy { it in result.almacenesVendedores }
+                        .thenBy { it.lowercase() }
+                )
+
             _uiState.update { it.copy(listaAlmacenes = lista) }
         }
     }
@@ -291,9 +383,14 @@ class InventarioViewModel(
         if (esAdmin) {
             cargarListaAlmacenes()
         } else {
-            // Si deja de ser admin (Modo Ruta), forzar su almacén actual
+            // Si deja de ser admin (Modo Ruta), forzar su almacén actual y sus perfiles asignados
+            perfilesAuditoriaJob?.cancel()
+            _perfilElegidoId.value = null
             viewModelScope.launch {
                 val user = usuarioRepo.obtenerUsuarioActual()
+                val perfilesPropios = parsearPerfilesJson(user?.perfilesVentaJson)
+                perfilesUsuarioActual = perfilesPropios
+                _perfilesAsignados.value = perfilesPropios
                 val alm = user?.ultimoAlmacenNombre ?: ""
                 if (alm.isNotEmpty()) {
                     seleccionarAlmacen(alm)
@@ -305,16 +402,20 @@ class InventarioViewModel(
     fun seleccionarAlmacen(almacen: String) {
         selectedWarehouseListener?.remove() 
         selectedDanadoListener?.remove()
+        perfilesAuditoriaJob?.cancel()
+        _perfilElegidoId.value = null
         
         _uiState.update { it.copy(isLoading = true, almacenSeleccionado = almacen, esVistaGlobal = false) }
 
         if (_uiState.value.isAdmin) {
-            // ... (búsqueda de perfiles) ...
-            viewModelScope.launch {
+            _stockRemoto.value = emptyMap()
+            _stockDanadoRemoto.value = emptyMap()
+            _perfilesAsignados.value = if (almacen == _uiState.value.rutaAsignada) perfilesUsuarioActual else emptyList()
+
+            perfilesAuditoriaJob = viewModelScope.launch {
                 try {
                     Log.d("InventarioVM", "Iniciando búsqueda de perfiles para auditoría en: $almacen")
                     val perfiles = mutableListOf<com.gruposanangel.delivery.data.PerfilVenta>()
-                    perfiles.add(com.gruposanangel.delivery.data.PerfilVenta("ALL", "TODO", emptyList()))
 
                     val destinoLimpio = almacen.replace("Vendedor ", "").trim()
                     var userDoc: com.google.firebase.firestore.DocumentSnapshot? = null
@@ -345,6 +446,7 @@ class InventarioViewModel(
                     if (userDoc != null && userDoc.exists()) {
                         Log.d("InventarioVM", "Dueño encontrado para perfiles: ${userDoc.getString("nombre")}")
                         
+                        @Suppress("UNCHECKED_CAST")
                         val arrayRaw = userDoc.get("perfilesVenta") as? List<Map<String, Any>>
                         val json = userDoc.getString("perfilesVentaJson") 
 
@@ -352,42 +454,26 @@ class InventarioViewModel(
                             arrayRaw.forEach { pMap ->
                                 val id = pMap["id"] as? String ?: UUID.randomUUID().toString()
                                 val nom = pMap["nombre"] as? String ?: ""
+                                @Suppress("UNCHECKED_CAST")
                                 val fRaw = pMap["filtros"] as? List<Map<String, Any>>
                                 val filts = fRaw?.map { f ->
                                     val m = f["marca"] as? String ?: ""
                                     val c = (f["categorias"] as? List<*>)?.mapNotNull { it.toString() } ?: emptyList()
                                     com.gruposanangel.delivery.data.FiltroPerfil(m, c)
                                 } ?: emptyList()
-                                if (nom.isNotEmpty()) {
-                                    if (perfiles.none { it.id == id }) {
-                                        perfiles.add(com.gruposanangel.delivery.data.PerfilVenta(id, nom, filts))
-                                    }
+                                if (nom.isNotEmpty() && perfiles.none { it.id == id }) {
+                                    perfiles.add(com.gruposanangel.delivery.data.PerfilVenta(id, nom, filts))
                                 }
                             }
                         } else if (!json.isNullOrBlank()) {
-                            try {
-                                val array = org.json.JSONArray(json)
-                                for (i in 0 until array.length()) {
-                                    val obj = array.getJSONObject(i)
-                                    val filtrosArr = obj.getJSONArray("filtros")
-                                    val filtros = mutableListOf<com.gruposanangel.delivery.data.FiltroPerfil>()
-                                    for (j in 0 until filtrosArr.length()) {
-                                        val fObj = filtrosArr.getJSONObject(j)
-                                        val catsArr = fObj.optJSONArray("categorias")
-                                        val cats = if (catsArr != null) (0 until catsArr.length()).map { catsArr.getString(it) } else emptyList()
-                                        filtros.add(com.gruposanangel.delivery.data.FiltroPerfil(fObj.getString("marca"), cats))
-                                    }
-                                    val id = obj.getString("id")
-                                    if (perfiles.none { it.id == id }) {
-                                        perfiles.add(com.gruposanangel.delivery.data.PerfilVenta(id, obj.getString("nombre"), filtros))
-                                    }
-                                }
-                            } catch (e: Exception) { Log.e("InventarioVM", "Error JSON perfiles", e) }
+                            perfiles.addAll(parsearPerfilesJson(json))
                         }
                     }
                     
-                    Log.d("InventarioVM", "Perfiles finales cargados para auditoría: ${perfiles.size}")
-                    _uiState.update { it.copy(perfilesDisponibles = perfiles, perfilSeleccionado = perfiles.first()) }
+                    Log.d("InventarioVM", "Perfiles asignados cargados para auditoría ($almacen): ${perfiles.size}")
+                    if (_uiState.value.almacenSeleccionado == almacen && !_uiState.value.esVistaGlobal) {
+                        _perfilesAsignados.value = perfiles
+                    }
                 } catch (e: Exception) { Log.e("InventarioVM", "Error auditoría perfiles", e) }
             }
         }
@@ -425,7 +511,10 @@ class InventarioViewModel(
     }
 
     fun activarVistaGlobal() {
-        val todoPerfil = com.gruposanangel.delivery.data.PerfilVenta("ALL", "TODO", emptyList())
+        perfilesAuditoriaJob?.cancel()
+        _perfilesAsignados.value = emptyList()
+        _perfilElegidoId.value = null
+        val todoPerfil = com.gruposanangel.delivery.data.PerfilVenta(PERFIL_ALL_ID, "TODO", emptyList())
         _uiState.update { it.copy(
             isLoading = true, 
             esVistaGlobal = true, 
@@ -445,20 +534,33 @@ class InventarioViewModel(
 
     private fun escucharNotificaciones(nombreAlmacen: String) {
         notificationsListener?.remove()
+
+        val calLimite = Calendar.getInstance().apply {
+            add(Calendar.DAY_OF_YEAR, -15)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val hace15DiasMillis = calLimite.timeInMillis
+        val hace15DiasTs = com.google.firebase.Timestamp(calLimite.time)
+
         notificationsListener = db.collection("ordenesTransferencia")
             .whereEqualTo("destino", nombreAlmacen)
+            .whereGreaterThanOrEqualTo("timestamp", hace15DiasTs)
             .orderBy("timestamp", Query.Direction.DESCENDING)
             .addSnapshotListener { snapshots, error ->
                 if (error != null) return@addSnapshotListener
                 
                 val nuevas = snapshots?.documents?.mapNotNull { doc ->
-                    if (doc.getString("estado") == "PENDIENTE") {
-                        val fecha = doc.getTimestamp("timestamp")?.toDate()
+                    val fecha = doc.getTimestamp("timestamp")?.toDate()
+                    val estaEnUltimos15Dias = fecha != null && fecha.time >= hace15DiasMillis
+                    if (doc.getString("estado") == "PENDIENTE" && estaEnUltimos15Dias) {
                         Notificacion(
                             id = doc.id,
                             titulo = "Carga de Almacén",
                             mensaje = "Nueva carga pendiente",
-                            fecha = fecha?.let { formatoFecha.format(it) } ?: "",
+                            fecha = formatoFecha.format(fecha),
                             esCarga = true,
                             aceptada = false
                         )

@@ -307,8 +307,40 @@ fun PantallaVentasRoomContent(
                                     style = if (esCancelada) androidx.compose.ui.text.TextStyle(textDecoration = TextDecoration.LineThrough) else androidx.compose.ui.text.TextStyle.Default
                                 )
                                 if (item.venta.total == 0.0) {
-                                    Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                        Text(item.venta.motivoVisita ?: "VISITA", modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 9.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Surface(shape = RoundedCornerShape(8.dp), color = WarningOrange.copy(alpha = 0.14f)) {
+                                        Text(
+                                            text = item.venta.motivoVisita ?: "VISITA",
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = WarningOrange,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    val fotoPendiente = !item.venta.fotoEvidenciaVisita.isNullOrBlank() && !item.venta.fotoSincronizada
+                                    val syncTxt = when {
+                                        !item.venta.sincronizado -> "PENDIENTE"
+                                        fotoPendiente -> "FOTO PEND."
+                                        else -> "SINCRONIZADA"
+                                    }
+                                    val syncColor = when {
+                                        !item.venta.sincronizado -> DelisaRed
+                                        fotoPendiente -> WarningOrange
+                                        else -> DelisaGreenDark
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = syncColor.copy(alpha = 0.1f)
+                                    ) {
+                                        Text(
+                                            text = syncTxt,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = syncColor
+                                        )
                                     }
                                 } else {
                                     Surface(

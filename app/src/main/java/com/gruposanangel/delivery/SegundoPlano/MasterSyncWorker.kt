@@ -34,15 +34,22 @@ class MasterSyncWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val uid = inputData.getString("uid") ?: return@withContext Result.failure()
         val esAdmin = inputData.getBoolean("esAdmin", false)
+        val esAlmacen = inputData.getBoolean("esAlmacen", false)
 
         try {
-            Log.d("MasterSyncWorker", "🛡️ Iniciando Blindaje Maestro para UID: $uid")
+            Log.d("MasterSyncWorker", "🛡️ Iniciando Blindaje Maestro para UID: $uid (esAlmacen=$esAlmacen)")
             
             // Inicializar Repositorios
             val db = AppDatabase.getDatabase(applicationContext)
             val firebaseDataSource = FirebaseDataSource()
             val ventaRepo = VentaRepository(db.VentaDao(), db.productoDao())
-            val inventarioRepo = RepositoryInventario(firebaseDataSource, db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())
+            val inventarioRepo = RepositoryInventario(
+                firebaseDataSource,
+                db.productoDao(),
+                db.VentaDao(),
+                db.movimientoInventarioDao(),
+                db.ordenTransferenciaDao()
+            )
             val clienteRepo = RepositoryCliente(db.clienteDao())
             val gastoRepo = RepositoryGasto(db.gastoDao())
 
@@ -58,14 +65,16 @@ class MasterSyncWorker(
             )
 
             // Reportar inicio
-            setProgress(workDataOf(PROGRESS_KEY to 0.1f, STATUS_KEY to "Sincronizando clientes..."))
+            val initialMsg = if (esAlmacen) "Sincronizando almacén..." else "Iniciando preparación offline..."
+            setProgress(workDataOf(PROGRESS_KEY to 0.05f, STATUS_KEY to initialMsg))
 
-            // Ejecutar la sincronización maestra
-            // Nota: Podríamos refactorizar SyncManager para que reporte progreso paso a paso,
-            // pero por ahora invocamos el método existente que ya es robusto.
-            syncManager.ejecutarSincronizacionMaestra(uid, esAdmin)
+            // Ejecutar la sincronización maestra reportando cada fase
+            syncManager.ejecutarSincronizacionMaestra(uid, esAdmin, esAlmacen) { progress, status ->
+                setProgress(workDataOf(PROGRESS_KEY to progress, STATUS_KEY to status))
+            }
 
-            setProgress(workDataOf(PROGRESS_KEY to 1.0f, STATUS_KEY to "Sincronización completada"))
+            val doneMsg = if (esAlmacen) "Almacén sincronizado" else "Listo para trabajar sin conexión"
+            setProgress(workDataOf(PROGRESS_KEY to 1.0f, STATUS_KEY to doneMsg))
             
             Log.d("MasterSyncWorker", "✅ Blindaje Maestro Completado Exitosamente")
             Result.success()

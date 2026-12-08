@@ -50,17 +50,27 @@ class SincronizarVentasWorker(
             // 🔥 2. Consulta Eficiente de Pendientes
             val pendientes = db.VentaDao().obtenerVentasPendientes()
             
-            // 🔥 2.1. También buscar ventas ya sincronizadas pero sin foto (Post-Sync)
-            val ventasSinFoto = db.VentaDao().obtenerVentasPorPeriodo(uidVendedor, System.currentTimeMillis() - 86400000, System.currentTimeMillis())
-                .filter { it.sincronizado && !it.fotoSincronizada && !it.fotoEvidenciaVisita.isNullOrEmpty() }
+            // 🔥 2.1. Buscar todas las ventas sincronizadas con foto pendiente (sin límite de 24h)
+            val ventasSinFoto = db.VentaDao().obtenerVentasConFotoPendiente()
+
+            // Aseguramos también drenar ubicaciones y visitas pendientes solo si realmente existen en Room
+            val hayUbicacionesPendientes = db.locationDao().obtenerConteoPendientes() > 0
+            val hayVisitasPendientes = db.visitaDao().obtenerPendientesSync().isNotEmpty()
+            if (hayUbicacionesPendientes || hayVisitasPendientes) {
+                LocationSyncWorker.enqueue(applicationContext)
+            }
 
             if (pendientes.isEmpty() && ventasSinFoto.isEmpty()) return Result.success()
 
             // 🔥 2.2. Procesar Actualización de Fotos Pendientes
             for (v in ventasSinFoto) {
                 if (isStopped) return Result.retry()
-                val exito = ventaRepo.actualizarFotoEvidencia(v.id, v.firestoreId!!, v.fotoEvidenciaVisita!!)
-                if (exito) db.VentaDao().marcarFotoSincronizada(v.id)
+                val docId = v.firestoreId?.takeIf { it.isNotBlank() } ?: v.id
+                val pathFoto = v.fotoEvidenciaVisita
+                if (!pathFoto.isNullOrBlank()) {
+                    val exito = ventaRepo.actualizarFotoEvidencia(v.id, docId, pathFoto)
+                    if (exito) db.VentaDao().marcarFotoSincronizada(v.id)
+                }
             }
 
             // 🔥 3. Subida en Ráfaga de Ventas Nuevas
@@ -113,7 +123,14 @@ class SincronizarVentasWorker(
                         latitudVenta = venta.latitudVenta,
                         longitudVenta = venta.longitudVenta,
                         fecha = venta.fecha,
-                        motivoVisita = venta.motivoVisita
+                        motivoVisita = venta.motivoVisita,
+                        distanciaAlClienteMetros = venta.distanciaAlClienteMetros,
+                        precisionGpsMetros = venta.precisionGpsMetros,
+                        tiempoPermanenciaSeg = venta.tiempoPermanenciaSeg,
+                        horaLlegadaLocal = venta.horaLlegadaLocal,
+                        origenValidacion = venta.origenValidacion,
+                        alertaMockGps = venta.alertaMockGps,
+                        visitaId = venta.visitaId
                     )
                 } catch (e: java.net.SocketTimeoutException) {
                     val errorMsg = "Tiempo de espera agotado (Timeout)"
@@ -157,6 +174,9 @@ class SincronizarVentasWorker(
                     db.VentaDao().registrarIntentoFallido(venta.id, mensaje)
                 }
             }
+
+            // Limpiar evidencias locales huérfanas (> 7 días) no asociadas a envíos pendientes
+            ventaRepo.limpiarEvidenciasLocalesAntiguas(applicationContext)
 
             Result.success()
         } catch (e: Exception) {

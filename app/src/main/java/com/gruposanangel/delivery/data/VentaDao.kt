@@ -29,6 +29,9 @@ interface VentaDao {
     @Query("SELECT * FROM ventas WHERE sincronizado = 0")
     suspend fun obtenerVentasPendientes(): List<VentaEntity>
 
+    @Query("SELECT * FROM ventas WHERE sincronizado = 1 AND fotoSincronizada = 0 AND fotoEvidenciaVisita IS NOT NULL AND fotoEvidenciaVisita != ''")
+    suspend fun obtenerVentasConFotoPendiente(): List<VentaEntity>
+
     @Query("SELECT * FROM detalle_ventas WHERE ventaId = :ventaId")
     suspend fun obtenerDetallesPorVenta(ventaId: String): List<VentaDetalleEntity>
 
@@ -109,6 +112,9 @@ interface VentaDao {
 
     @Query("SELECT * FROM ventas WHERE clienteId = :clienteId ORDER BY fecha DESC")
     suspend fun obtenerTodoHistorialCliente(clienteId: String): List<VentaEntity>
+
+    @Query("SELECT * FROM detalle_ventas WHERE ventaId IN (SELECT id FROM ventas WHERE clienteId = :clienteId)")
+    suspend fun obtenerDetallesPorCliente(clienteId: String): List<VentaDetalleEntity>
 
     @Query("SELECT MAX(fecha) FROM ventas WHERE almacenId = :almacenId")
     suspend fun obtenerFechaUltimaVentaLocal(almacenId: String): Long?

@@ -388,6 +388,8 @@ class RepositoryInventario(
 
     suspend fun obtenerListaAlmacenes(): List<String> = firebaseDataSource.obtenerListaAlmacenes()
 
+    suspend fun obtenerAlmacenesParaCargas(): AlmacenesCargasResult = firebaseDataSource.obtenerAlmacenesParaCargas()
+
     suspend fun obtenerStockDanado(almacen: String): Map<String, Int> {
         val stockNube = firebaseDataSource.obtenerStockDanado(almacen)
         val impactoLocal = obtenerImpactoDanadoPendiente(almacen)
@@ -625,12 +627,16 @@ class RepositoryInventario(
         return ordenTransferenciaDao?.obtenerDetallesPorOrden(ordenId) ?: emptyList()
     }
 
+    suspend fun obtenerOrdenLocal(ordenId: String): OrdenTransferenciaEntity? {
+        return ordenTransferenciaDao?.obtenerOrdenPorId(ordenId)
+    }
+
     fun obtenerMovimientosPorReferenciaLocal(referenciaId: String): Flow<List<MovimientoInventarioEntity>> {
         return movimientoInventarioDao?.obtenerMovimientosPorReferencia(referenciaId) ?: flowOf(emptyList())
     }
 
-    suspend fun sincronizarOrdenesPeriodo(inicio: Long, fin: Long) {
-        try {
+    suspend fun sincronizarOrdenesPeriodo(inicio: Long, fin: Long): Boolean {
+        return try {
             val snapshot = firestore.collection("ordenesTransferencia")
                 .whereGreaterThanOrEqualTo("timestamp", com.google.firebase.Timestamp(java.util.Date(inicio)))
                 .whereLessThanOrEqualTo("timestamp", com.google.firebase.Timestamp(java.util.Date(fin)))
@@ -679,13 +685,15 @@ class RepositoryInventario(
 
                 ordenTransferenciaDao?.insertarOrdenConDetalles(orden, detalles)
             }
+            !snapshot.metadata.isFromCache
         } catch (e: Exception) {
             Log.e(TAG, "Error sincronizando órdenes: ${e.message}")
+            false
         }
     }
 
-    suspend fun sincronizarMovimientosPeriodo(inicio: Long, fin: Long, filtroVendedor: String = "Todos") {
-        try {
+    suspend fun sincronizarMovimientosPeriodo(inicio: Long, fin: Long, filtroVendedor: String = "Todos"): Boolean {
+        return try {
             val tiposInteres = listOf("AJUSTE_ARQUEO_FALTANTE", "AJUSTE_ARQUEO_SOBRANTE", "AJUSTE_ARQUEO_OK", "LIQUIDACION")
             
             // 🔥 ESTRATEGIA ROBUSTA: Consultamos solo por rango de fecha para evitar requerir índices compuestos complejos.
@@ -707,9 +715,16 @@ class RepositoryInventario(
 
             val allDocs = (queryTS.documents + queryLong.documents).distinctBy { it.id }
 
+            // 🛡️ Protección offline-first: nunca sobrescribir movimientos locales pendientes de subir (sincronizado = 0)
+            val idsPendientesLocal = movimientoInventarioDao
+                ?.obtenerMovimientosPendientes()
+                ?.mapTo(HashSet()) { it.id }
+                .orEmpty()
+
             Log.d(TAG, "📥 Sincronización: Se encontraron ${allDocs.size} movimientos totales en el periodo.")
 
             allDocs.forEach { doc ->
+                if (idsPendientesLocal.contains(doc.id)) return@forEach
                 val data = doc.data ?: return@forEach
                 
                 // Filtrado manual en Kotlin (No requiere índices en Firestore)
@@ -749,8 +764,10 @@ class RepositoryInventario(
                 movimientoInventarioDao?.insertarMovimiento(mov)
             }
             Log.d(TAG, "✅ Sincronización de movimientos completada satisfactoriamente.")
+            !queryTS.metadata.isFromCache && !queryLong.metadata.isFromCache
         } catch (e: Exception) {
             Log.e(TAG, "❌ Error crítico sincronizando movimientos: ${e.message}")
+            false
         }
     }
 }

@@ -22,8 +22,41 @@ data class VendedorUbicacion(
     val battery: Int,
     val status: String,
     val timestamp: Timestamp,
-    val bearing: Float = 0f // 🔥 Nuevo: Dirección de la brújula/movimiento
+    val bearing: Float = 0f, // 🔥 Nuevo: Dirección de la brújula/movimiento
+    val vendedorUid: String = "",
+    val nombreRutaDisplay: String = ""
 )
+
+data class UnidadMapaAdmin(
+    val id: String,
+    val nombre: String,
+    val vendedorUid: String = "",
+    val vendedorNombre: String = "",
+    val almacenId: String = "",
+    val almacenNombre: String = "",
+    val rutaEspejoId: String = "",
+    val rutaEspejoNombre: String = "",
+    val esEspejo: Boolean = false
+) {
+    private fun norm(s: String): String = s.trim().replace(" ", "").lowercase()
+
+    fun rutasPropiasNorm(): Set<String> = listOf(id, nombre)
+        .map { norm(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
+    fun almacenesPropiosNorm(): Set<String> = listOf(almacenId, almacenNombre)
+        .map { norm(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
+    fun rutasItinerarioCandidatas(): List<String> = listOf(rutaEspejoNombre, rutaEspejoId, nombre, id)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+
+    fun etiquetaCorta(): String = nombre.replace(" Delisa", "", ignoreCase = true).trim()
+}
 
 data class Cliente(
     val id: String,
@@ -33,7 +66,26 @@ data class Cliente(
     val valor: String,
     val nombreDueno: String?,
     val telefono: String?,
-    val fotoUrl: String?
+    val fotoUrl: String?,
+    val ordenVisita: Int = 0,
+    val metaInteligente: Double = 0.0,
+    val probabilidadPct: Int? = null,
+    val promedioCompra: Double = 0.0,
+    val ultimasVisitas: List<VisitaHistorialSlotPdf> = emptyList(),
+    val motivoSinVentaHoy: String? = null,
+    val ultimoTicketIdHoy: String? = null
+)
+
+data class MapaClienteInteligencia(
+    val metaObjetivo: Double = 0.0,
+    val probabilidadPct: Int? = null,
+    val promedioCompra: Double = 0.0,
+    val ultimasVisitas: List<VisitaHistorialSlotPdf> = emptyList(),
+    val notaIntro: String = "",
+    val ticketSiCompraTotal: Double = 0.0,
+    val estadoComercial: EstadoComercialCliente? = null,
+    val badgeEstado: String = "",
+    val diagnosticoEstado: String = ""
 )
 
 class AnimatableMarker(initialLat: Double, initialLng: Double, initialRadius: Float) {

@@ -63,12 +63,27 @@ fun PantallaArqueo(navController: NavController) {
     val db = AppDatabase.getDatabase(context)
     val firebaseDataSource = FirebaseDataSource()
     val repoUsuario = RepositoryUsuario(firebaseDataSource, db.usuarioDao())
-    val inventarioRepo = RepositoryInventario(firebaseDataSource, db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())
+    val inventarioRepo = RepositoryInventario(
+        firebaseDataSource, 
+        db.productoDao(), 
+        db.VentaDao(), 
+        db.movimientoInventarioDao(), 
+        db.ordenTransferenciaDao()
+    )
     val ventaRepo = com.gruposanangel.delivery.VentaRepository(db.VentaDao(), db.productoDao())
     val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid ?: ""
 
     val viewModel: ArqueoViewModel = viewModel(
-        factory = ArqueoViewModelFactory(db.VentaDao(), db.productoDao(), inventarioRepo, repoUsuario, ventaRepo, uid)
+        factory = ArqueoViewModelFactory(
+            db.VentaDao(), 
+            db.productoDao(), 
+            inventarioRepo, 
+            repoUsuario, 
+            ventaRepo, 
+            uid,
+            db.ordenTransferenciaDao(),
+            db.movimientoInventarioDao()
+        )
     )
 
     val uiState by viewModel.uiState.collectAsState()
@@ -291,7 +306,7 @@ fun BitacoraMovimientosTab(state: ArqueoUiState) {
             }
             
             // ARQUEO CON VALOR
-            val totalValorArqueo = state.productosArqueo.sumOf { (it.stockReal.toIntOrNull() ?: 0) * it.precio }
+            val totalValorArqueo = state.productosArqueo.sumOf { it.stockArqueoMostrar * it.precio }
             Column(Modifier.width(80.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("ARQUEO", fontSize = 10.sp, fontWeight = FontWeight.Black, color = DelisaRed)
                 Text(nf.format(totalValorArqueo), fontSize = 8.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
@@ -307,29 +322,43 @@ fun BitacoraMovimientosTab(state: ArqueoUiState) {
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
 
-        LazyColumn(modifier = Modifier.weight(1f)) {
-            itemsIndexed(state.productosArqueo, key = { _, producto -> producto.id }) { index, producto ->
-                val backgroundColor = if (index % 2 != 0) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surface
-                Row(
-                    modifier = Modifier
-                        .horizontalScroll(scrollState)
-                        .background(backgroundColor)
-                        .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
-                ) {
-                    TableCell(producto.nombre, 180.dp, textAlign = TextAlign.Start, isBold = true, color = MaterialTheme.colorScheme.onSurface)
-                    TableCell("${producto.stockInicialBitacora}", 70.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    producto.cargasPorDia.forEach { cant ->
-                        TableCell(if (cant > 0) "$cant" else "-", 70.dp, color = if (cant > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
-                    }
-                    
-                    TableCell(if (producto.stockReal.isEmpty()) "0" else producto.stockReal, 80.dp, isBold = true, color = DelisaRed)
+        if (state.isLoading && state.productosArqueo.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = DelisaRed)
+            }
+        } else if (state.productosArqueo.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f).padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    "No se encontraron productos en el catálogo para esta ruta.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                itemsIndexed(state.productosArqueo, key = { _, producto -> producto.id }) { index, producto ->
+                    val backgroundColor = if (index % 2 != 0) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surface
+                    Row(
+                        modifier = Modifier
+                            .horizontalScroll(scrollState)
+                            .background(backgroundColor)
+                            .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
+                    ) {
+                        TableCell(producto.nombre, 180.dp, textAlign = TextAlign.Start, isBold = true, color = MaterialTheme.colorScheme.onSurface)
+                        TableCell("${producto.stockInicialBitacora}", 70.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        producto.cargasPorDia.forEach { cant ->
+                            TableCell(if (cant > 0) "$cant" else "-", 70.dp, color = if (cant > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+                        }
+                        
+                        TableCell(if (producto.stockReal.isEmpty()) "${producto.stockTeorico}" else producto.stockReal, 80.dp, isBold = true, color = DelisaRed)
 
-                    val colorDif = when {
-                        producto.difBitacora < 0 -> DelisaRed
-                        producto.difBitacora > 0 -> DelisaGreenDark
-                        else -> MaterialTheme.colorScheme.onSurface
+                        val colorDif = when {
+                            producto.difBitacora < 0 -> DelisaRed
+                            producto.difBitacora > 0 -> DelisaGreenDark
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        TableCell("${producto.difBitacora}", 70.dp, color = colorDif, isBold = true)
                     }
-                    TableCell("${producto.difBitacora}", 70.dp, color = colorDif, isBold = true)
                 }
             }
         }

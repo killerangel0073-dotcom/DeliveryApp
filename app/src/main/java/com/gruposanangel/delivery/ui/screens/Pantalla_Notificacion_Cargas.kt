@@ -11,7 +11,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,10 +26,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -166,6 +170,7 @@ fun PantallaNotificacionesContent(
     onDateRangeSelected: (Long, Long) -> Unit = { _, _ -> }
 ) {
     val showRangePicker = remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
 
     if (showRangePicker.value) {
         DateRangePickerDialogMaterial3(
@@ -185,10 +190,16 @@ fun PantallaNotificacionesContent(
                 title = { Text("CENTRO DE MENSAJES", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface, letterSpacing = 1.sp) },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Regresar", tint = DelisaRed) } },
                 actions = {
-                    IconButton(onClick = { showRangePicker.value = true }) {
+                    IconButton(onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showRangePicker.value = true
+                    }) {
                         Icon(Icons.Default.CalendarMonth, "Filtrar por fecha", tint = DelisaRed)
                     }
-                    IconButton(onClick = onEmergencyClick) {
+                    IconButton(onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onEmergencyClick()
+                    }) {
                         Icon(Icons.Default.WifiOff, "Carga Emergencia", tint = DelisaRed)
                     }
                 },
@@ -199,25 +210,59 @@ fun PantallaNotificacionesContent(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             // 🔥 TRANSICIÓN FLUIDA: Skeleton -> Contenido Real
-            Crossfade(targetState = uiState.isLoading, label = "notifContentTransition") { isLoading ->
+            Crossfade(targetState = uiState.isLoading, animationSpec = tween(260), label = "notifContentTransition") { isLoading ->
                 if (isLoading) {
                     NotificacionesSkeleton()
                 } else {
                     if (uiState.notificaciones.isEmpty()) {
+                        var emptyVisible by remember { mutableStateOf(false) }
+                        LaunchedEffect(Unit) { emptyVisible = true }
+                        val emptyAlpha by animateFloatAsState(if (emptyVisible) 1f else 0f, tween(300), label = "emptyAlpha")
+                        val emptyScale by animateFloatAsState(if (emptyVisible) 1f else 0.9f, spring(0.75f, Spring.StiffnessMediumLow), label = "emptyScale")
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = emptyAlpha
+                                    scaleX = emptyScale
+                                    scaleY = emptyScale
+                                }
+                            ) {
                                 Icon(Icons.Default.Notifications, null, modifier = Modifier.size(64.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
                                 Spacer(Modifier.height(16.dp))
                                 Text("Sin notificaciones en este periodo", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 TextButton(onClick = { showRangePicker.value = true }) {
-                                    Text("Cambiar fechas", color = DelisaRed)
+                                    Text("Cambiar fechas", color = DelisaRed, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
                     } else {
                         LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            items(uiState.notificaciones, key = { it.id }) { noti ->
-                                NotificacionItem(noti) { onItemClick(noti) }
+                            itemsIndexed(uiState.notificaciones, key = { _, it -> it.id }) { index, noti ->
+                                var itemVisible by remember(noti.id) { mutableStateOf(false) }
+                                LaunchedEffect(noti.id) { itemVisible = true }
+                                val delayMs = (index * 25).coerceAtMost(200)
+                                val alphaAnim by animateFloatAsState(
+                                    targetValue = if (itemVisible) 1f else 0f,
+                                    animationSpec = tween(durationMillis = 200, delayMillis = delayMs, easing = FastOutSlowInEasing),
+                                    label = "notiAlpha"
+                                )
+                                val offsetAnim by animateFloatAsState(
+                                    targetValue = if (itemVisible) 0f else 20f,
+                                    animationSpec = tween(durationMillis = 200, delayMillis = delayMs, easing = FastOutSlowInEasing),
+                                    label = "notiOffset"
+                                )
+                                Box(
+                                    modifier = Modifier.graphicsLayer {
+                                        alpha = alphaAnim
+                                        translationY = offsetAnim
+                                    }
+                                ) {
+                                    NotificacionItem(noti) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onItemClick(noti)
+                                    }
+                                }
                             }
                         }
                     }
@@ -227,7 +272,6 @@ fun PantallaNotificacionesContent(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DateRangePickerDialogMaterial3(
     initialStartDate: Long,
@@ -235,67 +279,14 @@ fun DateRangePickerDialogMaterial3(
     onRangeSelected: (Long, Long) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val state = rememberDateRangePickerState(
-        initialSelectedStartDateMillis = initialStartDate,
-        initialSelectedEndDateMillis = initialEndDate
+    com.gruposanangel.delivery.ui.components.DelisaDateRangePickerSheet(
+        show = true,
+        onDismissRequest = onDismiss,
+        initialStartDateMillis = initialStartDate,
+        initialEndDateMillis = initialEndDate,
+        titulo = "SELECCIONA EL PERIODO",
+        onDateRangeSelected = onRangeSelected
     )
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.85f)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                DateRangePicker(
-                    state = state,
-                    modifier = Modifier.weight(1f),
-                    title = { Text("Selecciona el periodo", modifier = Modifier.padding(16.dp), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) },
-                    headline = { 
-                        val start = state.selectedStartDateMillis
-                        val end = state.selectedEndDateMillis
-                        if (start != null && end != null) {
-                            val sdf = SimpleDateFormat("dd MMM", Locale.forLanguageTag("es-MX"))
-                            Text("${sdf.format(Date(start))} - ${sdf.format(Date(end))}", modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.onSurface)
-                        } else {
-                            Text("Rango de fechas", modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.onSurface)
-                        }
-                    },
-                    showModeToggle = false,
-                    colors = DatePickerDefaults.colors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        titleContentColor = MaterialTheme.colorScheme.onSurface,
-                        headlineContentColor = DelisaRed,
-                        selectedDayContainerColor = DelisaRed,
-                        selectedDayContentColor = Color.White,
-                        dayInSelectionRangeContainerColor = DelisaRed.copy(alpha = 0.15f),
-                        dayInSelectionRangeContentColor = DelisaRed,
-                        todayContentColor = DelisaRed,
-                        todayDateBorderColor = DelisaRed
-                    )
-                )
-                
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(8.dp),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = onDismiss) { Text("CANCELAR", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = {
-                            val start = state.selectedStartDateMillis
-                            val end = state.selectedEndDateMillis
-                            if (start != null) {
-                                // Si solo seleccionó una fecha, usamos la misma para inicio y fin
-                                onRangeSelected(start, end ?: (start + 86399999))
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = DelisaRed)
-                    ) { Text("APLICAR", color = Color.White) }
-                }
-            }
-        }
-    }
 }
 
 @Composable
@@ -303,13 +294,18 @@ fun NotificacionItem(noti: Notificacion, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     
-    val scale by animateFloatAsState(targetValue = if (isPressed) 0.96f else 1f, animationSpec = spring(0.6f, 300f), label = "")
-    
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+        label = "notiPressScale"
+    )
+
     val esCancelada = noti.estado == "CANCELADA"
     val esAceptada = noti.aceptada && !esCancelada
     val esLiquidacion = noti.esLiquidacion || noti.titulo.contains("LIQUIDACIÓN")
     val esArqueo = !noti.esCarga || noti.titulo.contains("AUDITORÍA") || noti.titulo.contains("ARQUEO")
-    
+    val esPendienteActiva = (!esAceptada && noti.esCarga && !esCancelada) || (noti.esEmergencia && !esAceptada && !esCancelada)
+
     val statusColor = when {
         esCancelada -> Color.Gray
         esLiquidacion -> MaterialTheme.colorScheme.onSurface
@@ -320,6 +316,11 @@ fun NotificacionItem(noti: Notificacion, onClick: () -> Unit) {
     }
 
     val formatoMoneda = remember { NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX")) }
+    val cardElevation by animateDpAsState(
+        targetValue = if (isPressed) 1.dp else if (esPendienteActiva) 6.dp else 4.dp,
+        animationSpec = tween(150),
+        label = "notiCardElevation"
+    )
 
     Card(
         modifier = Modifier
@@ -329,10 +330,15 @@ fun NotificacionItem(noti: Notificacion, onClick: () -> Unit) {
                 scaleY = scale 
                 alpha = if (esCancelada) 0.8f else 1f
             }
-            .shadow(if (isPressed) 1.dp else 4.dp, RoundedCornerShape(24.dp))
+            .shadow(
+                elevation = cardElevation,
+                shape = RoundedCornerShape(24.dp),
+                ambientColor = if (esPendienteActiva) statusColor.copy(alpha = 0.35f) else Color.Black,
+                spotColor = if (esPendienteActiva) statusColor.copy(alpha = 0.35f) else Color.Black
+            )
             .border(
                 width = if (esLiquidacion) 1.5.dp else if (!esAceptada && noti.esCarga) 2.dp else 1.dp,
-                color = statusColor.copy(alpha = if (!esAceptada && noti.esCarga || esLiquidacion) 0.4f else 0.2f),
+                color = statusColor.copy(alpha = if ((!esAceptada && noti.esCarga) || esLiquidacion) 0.4f else 0.2f),
                 shape = RoundedCornerShape(24.dp)
             )
             .clickable(
@@ -349,28 +355,36 @@ fun NotificacionItem(noti: Notificacion, onClick: () -> Unit) {
         )
     ) {
         Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            // Icono Circular
+            // Icono Circular con pulso en pendientes/emergencias
             Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(statusColor.copy(0.08f))
-                    .border(0.5.dp, statusColor.copy(0.15f), CircleShape), 
+                modifier = Modifier.size(52.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = when {
-                        noti.esEmergencia -> Icons.Default.FlashOn
-                        esCancelada -> Icons.Default.Cancel
-                        esLiquidacion -> Icons.Default.Warehouse
-                        esArqueo -> Icons.AutoMirrored.Filled.FactCheck
-                        !esAceptada -> Icons.Default.Inventory
-                        else -> Icons.Default.CheckCircle
-                    }, 
-                    contentDescription = null, 
-                    tint = statusColor, 
-                    modifier = Modifier.size(26.dp)
-                )
+                if (esPendienteActiva) {
+                    PendingNotiAura(color = statusColor)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(statusColor.copy(0.08f))
+                        .border(0.5.dp, statusColor.copy(0.15f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = when {
+                            noti.esEmergencia -> Icons.Default.FlashOn
+                            esCancelada -> Icons.Default.Cancel
+                            esLiquidacion -> Icons.Default.Warehouse
+                            esArqueo -> Icons.AutoMirrored.Filled.FactCheck
+                            !esAceptada -> Icons.Default.Inventory
+                            else -> Icons.Default.CheckCircle
+                        },
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
 
             Spacer(Modifier.width(16.dp))
@@ -522,21 +536,71 @@ fun DialogoAutorizacionEmergencia(
 }
 
 @Composable
+private fun PendingNotiAura(color: Color) {
+    val infiniteTransition = rememberInfiniteTransition(label = "pendingNotiAura")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 0.92f,
+        targetValue = 1.24f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "auraScale"
+    )
+    val pulseAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "auraAlpha"
+    )
+    Box(
+        modifier = Modifier
+            .size(52.dp)
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+                alpha = pulseAlpha
+            }
+            .border(2.dp, color, CircleShape)
+    )
+}
+
+@Composable
 fun NotificacionesSkeleton() {
+    val infiniteTransition = rememberInfiniteTransition(label = "notiSkeletonShimmer")
+    val shimmerX by infiniteTransition.animateFloat(
+        initialValue = -300f,
+        targetValue = 1100f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmerX"
+    )
+    val baseColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+    val highlightColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(baseColor, highlightColor, baseColor),
+        start = Offset(shimmerX - 200f, 0f),
+        end = Offset(shimmerX + 200f, 180f)
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        val skeletonColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
         repeat(6) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(100.dp)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(skeletonColor)
+                    .background(shimmerBrush)
             )
         }
     }

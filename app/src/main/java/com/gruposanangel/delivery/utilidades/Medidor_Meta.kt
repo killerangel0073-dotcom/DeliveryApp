@@ -6,10 +6,13 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoGraph
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,10 +21,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
@@ -29,13 +35,11 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gruposanangel.delivery.ui.theme.*
 import java.text.NumberFormat
 import java.util.*
-import androidx.compose.ui.draw.shadow
 
 /**
  * Lógica de persistencia de metas
@@ -73,23 +77,42 @@ fun MedidorDeMetaPremium(
     avance: Double,
     numDias: Int = 1,
     isLoading: Boolean = false,
-    onUpdateMeta: (Double) -> Unit,
-    onUpdateClientes: (Int) -> Unit,
+    onUpdateMeta: ((Double) -> Unit)? = null,
+    onUpdateClientes: ((Int) -> Unit)? = null,
+    permitirEditarMeta: Boolean = false,
     onCalendarClick: (() -> Unit)? = null,
     fechaInicio: Long? = null,
-    fechaFin: Long? = null
+    fechaFin: Long? = null,
+    esMetaInteligente: Boolean = false,   // 🎯 Muestra la etiqueta "META INTELIGENTE"
+    metaCalculando: Boolean = false       // 🎯 Meta aún resolviéndose
 ) {
-    val currencyFormat = remember { NumberFormat.getCurrencyInstance(Locale("es", "MX")) }
-    val isDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val currencyFormat = remember { NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX")) }
+    val haptic = LocalHapticFeedback.current
+    val isPreview = LocalInspectionMode.current
     var showMetaDialog by remember { mutableStateOf(false) }
     var showClientesDialog by remember { mutableStateOf(false) }
 
-    val esLogrado = avance >= metaDelDia && !isLoading
+    val esLogrado = avance >= metaDelDia && !isLoading && !metaCalculando && metaDelDia > 0
+    val estaCalculando = isLoading || metaCalculando
+
+    // Entrada suave de la tarjeta hero
+    var visible by remember { mutableStateOf(isPreview) }
+    LaunchedEffect(Unit) { visible = true }
+    val enterScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.96f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "medidorEnterScale"
+    )
+    val enterAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        label = "medidorEnterAlpha"
+    )
 
     // --- LÓGICA DE TÍTULO DINÁMICO ---
     val tituloLabel = remember(fechaInicio, fechaFin, esLogrado, numDias) {
         if (esLogrado) return@remember "¡META ALCANZADA!"
-        
+
         if (fechaInicio == null || fechaFin == null || fechaInicio == 0L) {
             return@remember if (numDias > 1) "PROGRESO DEL PERIODO" else "PROGRESO DEL DÍA"
         }
@@ -99,19 +122,19 @@ fun MedidorDeMetaPremium(
         val calHoy = Calendar.getInstance()
 
         val esMismoDia = calInicio.get(Calendar.YEAR) == calFin.get(Calendar.YEAR) &&
-                        calInicio.get(Calendar.DAY_OF_YEAR) == calFin.get(Calendar.DAY_OF_YEAR)
+            calInicio.get(Calendar.DAY_OF_YEAR) == calFin.get(Calendar.DAY_OF_YEAR)
 
         if (esMismoDia) {
             val esHoy = calInicio.get(Calendar.YEAR) == calHoy.get(Calendar.YEAR) &&
-                       calInicio.get(Calendar.DAY_OF_YEAR) == calHoy.get(Calendar.DAY_OF_YEAR)
-            
+                calInicio.get(Calendar.DAY_OF_YEAR) == calHoy.get(Calendar.DAY_OF_YEAR)
+
             if (esHoy) "VENTA DEL DÍA"
             else {
-                val sdfDia = java.text.SimpleDateFormat("EEEE d 'de' MMMM", Locale("es", "MX"))
+                val sdfDia = java.text.SimpleDateFormat("EEEE d 'de' MMMM", Locale.forLanguageTag("es-MX"))
                 sdfDia.format(calInicio.time).lowercase().replaceFirstChar { it.uppercase() }
             }
         } else {
-            val sdfPeriodo = java.text.SimpleDateFormat("d 'de' MMM", Locale("es", "MX"))
+            val sdfPeriodo = java.text.SimpleDateFormat("d 'de' MMM", Locale.forLanguageTag("es-MX"))
             val inicioStr = sdfPeriodo.format(calInicio.time).replace(".", "")
             val finStr = sdfPeriodo.format(calFin.time).replace(".", "")
             "$inicioStr al $finStr".uppercase()
@@ -120,31 +143,86 @@ fun MedidorDeMetaPremium(
 
     // --- ANIMACIONES ---
     val infiniteTransition = rememberInfiniteTransition(label = "premiumEffects")
-    
-    // 1. Sheen (Brillo diagonal)
-    val lightSheenOffset by infiniteTransition.animateFloat(
-        initialValue = -1500f, targetValue = 1500f,
-        animationSpec = infiniteRepeatable(tween(3500, easing = LinearOutSlowInEasing), RepeatMode.Restart),
+
+    // 1. Sheen (Brillo diagonal sutil y elegante)
+    val lightSheenProgress by infiniteTransition.animateFloat(
+        initialValue = -0.5f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3600, delayMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
         label = "sheen"
     )
 
-    // 2. Respiración enérgica
+    // 2. Haz de luz giratorio alrededor de la tarjeta mientras calcula o al lograr meta
+    val beamAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "medidorBeamAngle"
+    )
+
+    // 3. Respiración enérgica en anillo de porcentaje cuando se alcanza la meta
     val breathingScale by infiniteTransition.animateFloat(
-        initialValue = 0.95f, targetValue = 1.05f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        initialValue = 0.96f,
+        targetValue = 1.05f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "breath"
     )
 
     val glowAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.4f, targetValue = 0.8f,
-        animationSpec = infiniteRepeatable(tween(1500), RepeatMode.Reverse),
+        initialValue = 0.35f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "glow"
     )
 
+    val beamAlpha by animateFloatAsState(
+        targetValue = if (estaCalculando || esLogrado) 1f else 0f,
+        animationSpec = tween(280),
+        label = "medidorBeamAlpha"
+    )
+    val framePadding by animateDpAsState(
+        targetValue = if (estaCalculando || esLogrado) 2.5.dp else 0.dp,
+        animationSpec = tween(240),
+        label = "medidorFramePadding"
+    )
+
+    val beamColors = remember(esLogrado) {
+        if (esLogrado) {
+            listOf(
+                Color.Transparent,
+                Color(0xFFFFD54F).copy(alpha = 0.40f),
+                Color(0xFFFFF59D),
+                Color.White,
+                Color(0xFFFFB74D),
+                Color.Transparent,
+                Color.Transparent
+            )
+        } else {
+            listOf(
+                Color.Transparent,
+                DelisaRed.copy(alpha = 0.35f),
+                Color(0xFFFF5252),
+                Color(0xFFFFB74D),
+                Color.White.copy(alpha = 0.95f),
+                Color(0xFFFF5252),
+                DelisaRed.copy(alpha = 0.25f),
+                Color.Transparent,
+                Color.Transparent,
+                Color.Transparent
+            )
+        }
+    }
+
     val porcentajeReal = if (metaDelDia > 0) (avance / metaDelDia).toFloat() else 0f
-    val animatedProgress = animateFloatAsState(
+    val animatedProgress by animateFloatAsState(
         targetValue = porcentajeReal.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 950, easing = FastOutSlowInEasing),
         label = "progreso"
     )
 
@@ -153,95 +231,167 @@ fun MedidorDeMetaPremium(
     val totalFaltantes = (totalClientes - clientesVisitados).coerceAtLeast(0)
     val ticketNecesario = if (totalFaltantes > 0) falta / totalFaltantes else 0.0
 
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        // HALO TRASERO (Backlight)
-        if (esLogrado) {
-            val haloColor = if (isDark) Color.White.copy(0.4f) else DelisaRed.copy(0.6f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = enterScale
+                scaleY = enterScale
+                alpha = enterAlpha
+            }
+            .shadow(
+                elevation = if (esLogrado) 16.dp else 10.dp,
+                shape = RoundedCornerShape(26.dp),
+                ambientColor = DelisaRed.copy(alpha = if (esLogrado) 0.65f else 0.45f),
+                spotColor = DelisaRed.copy(alpha = if (esLogrado) 0.65f else 0.45f)
+            )
+            .clip(RoundedCornerShape(26.dp))
+            .background(DelisaRedDark)
+    ) {
+        // ✨ Halo luminoso giratorio en el borde mientras calcula la meta o cuando se alcanza
+        if (beamAlpha > 0.01f) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.9f)
-                    .height(130.dp)
-                    .shadow(elevation = 20.dp, shape = RoundedCornerShape(24.dp))
-                    .background(haloColor, RoundedCornerShape(24.dp))
+                    .matchParentSize()
+                    .graphicsLayer {
+                        alpha = beamAlpha
+                        rotationZ = beamAngle
+                        scaleX = 2.6f
+                        scaleY = 2.6f
+                    }
+                    .background(Brush.sweepGradient(beamColors))
             )
         }
 
-        Card(
+        Surface(
             modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .wrapContentHeight()
-                .shadow(elevation = if (esLogrado) 12.dp else 6.dp, shape = RoundedCornerShape(24.dp)),
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.onSurface)
+                .fillMaxWidth()
+                .padding(framePadding),
+            shape = RoundedCornerShape(if (estaCalculando || esLogrado) 24.dp else 26.dp),
+            color = DelisaRed
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .drawWithContent {
-                        // FONDO BASE
+                        // FONDO BASE DEGRADADO
                         val gradient = if (esLogrado) {
-                            Brush.verticalGradient(listOf(Color(0xFFE30613), Color(0xFF900000)))
+                            Brush.linearGradient(
+                                colors = listOf(Color(0xFFE30613), Color(0xFFB71C1C), Color(0xFF7F0000)),
+                                start = Offset(0f, 0f),
+                                end = Offset(size.width, size.height)
+                            )
                         } else {
-                            Brush.verticalGradient(listOf(DelisaRed, DelisaRedDark))
-                        }
-                        drawRect(brush = gradient)
-                        
-                        // ✨ REFLEXIÓN DE LUZ PREMIUM
-                        if (esLogrado) {
-                            drawRect(
-                                brush = Brush.linearGradient(
-                                    colors = listOf(Color.Transparent, Color.White.copy(0.1f), Color.White.copy(0.3f), Color.White.copy(0.1f), Color.Transparent),
-                                    start = Offset(lightSheenOffset, 0f),
-                                    end = Offset(lightSheenOffset + 500f, size.height)
-                                )
+                            Brush.linearGradient(
+                                colors = listOf(DelisaRed, DelisaRedDark),
+                                start = Offset(0f, 0f),
+                                end = Offset(size.width, size.height)
                             )
                         }
-                        
+                        drawRect(brush = gradient)
+
+                        // ✨ REFLEXIÓN DE LUZ DIAGONAL (sutil en modo normal, intensa cuando se alcanza la meta)
+                        val sheenWidth = size.width * 0.42f
+                        val startX = size.width * lightSheenProgress
+                        val peakAlpha = if (esLogrado) 0.28f else 0.09f
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.White.copy(alpha = peakAlpha * 0.35f),
+                                    Color.White.copy(alpha = peakAlpha),
+                                    Color.White.copy(alpha = peakAlpha * 0.35f),
+                                    Color.Transparent
+                                ),
+                                start = Offset(startX, 0f),
+                                end = Offset(startX + sheenWidth, size.height)
+                            )
+                        )
+
                         drawContent()
                     }
-                    .padding(12.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Column {
                     // HEADER
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.align(Alignment.CenterStart).padding(end = 75.dp)) {
-                            Text(tituloLabel, color = Color.White.copy(0.8f), fontSize = 11.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) 
-                            
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            AnimatedContent(
+                                targetState = tituloLabel,
+                                transitionSpec = {
+                                    (fadeIn(tween(220)) + slideInVertically { -it / 3 })
+                                        .togetherWith(fadeOut(tween(150)) + slideOutVertically { it / 3 })
+                                },
+                                label = "tituloMetaAnim"
+                            ) { label ->
+                                Text(
+                                    text = label,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 1.1.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
                             AnimatedContent(
                                 targetState = avance,
                                 transitionSpec = {
                                     (slideInVertically { height -> height } + fadeIn() togetherWith
-                                     slideOutVertically { height -> -height } + fadeOut()).using(SizeTransform(clip = false))
-                                }, label = "montoAnim"
+                                        slideOutVertically { height -> -height } + fadeOut()).using(SizeTransform(clip = false))
+                                },
+                                label = "montoAnim"
                             ) { targetAvance ->
                                 Text(
-                                    currencyFormat.format(targetAvance),
-                                    color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black,
+                                    text = currencyFormat.format(targetAvance),
+                                    color = Color.White,
+                                    fontSize = 28.sp,
+                                    fontWeight = FontWeight.Black,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     style = androidx.compose.ui.text.TextStyle(
-                                        shadow = if (esLogrado) Shadow(color = Color.Black.copy(0.4f), offset = Offset(0f, 4f), blurRadius = 8f) else null
+                                        shadow = if (esLogrado) Shadow(
+                                            color = Color.Black.copy(alpha = 0.4f),
+                                            offset = Offset(0f, 4f),
+                                            blurRadius = 8f
+                                        ) else null
                                     )
                                 )
                             }
                         }
 
                         Row(
-                            modifier = Modifier.align(Alignment.TopEnd),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.End
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            // Anillo de porcentaje animado
                             Box(
-                                contentAlignment = Alignment.Center, 
-                                modifier = Modifier
-                                    .padding(top = 2.dp)
-                                    .scale(if (esLogrado) breathingScale else 1f)
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.scale(if (esLogrado) breathingScale else 1f)
                             ) {
-                                Canvas(modifier = Modifier.size(54.dp)) { 
-                                    drawArc(Color.White.copy(0.2f), 0f, 360f, false, style = Stroke(6f))
-                                    drawArc(Color.White, -90f, 360f * animatedProgress.value, false, style = Stroke(6f, cap = StrokeCap.Round))
-                                    
+                                Canvas(modifier = Modifier.size(54.dp)) {
+                                    drawArc(
+                                        color = Color.White.copy(alpha = 0.22f),
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        style = Stroke(width = 6.5f)
+                                    )
+                                    drawArc(
+                                        color = Color.White,
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * animatedProgress,
+                                        useCenter = false,
+                                        style = Stroke(width = 6.5f, cap = StrokeCap.Round)
+                                    )
                                     if (esLogrado) {
                                         drawArc(
-                                            color = Color.White.copy(alpha = glowAlpha * 0.4f),
+                                            color = Color.White.copy(alpha = glowAlpha * 0.45f),
                                             startAngle = 0f,
                                             sweepAngle = 360f,
                                             useCenter = false,
@@ -253,26 +403,50 @@ fun MedidorDeMetaPremium(
                                     targetState = (porcentajeReal * 100).toInt(),
                                     transitionSpec = {
                                         (slideInVertically { height -> height } + fadeIn() togetherWith
-                                         slideOutVertically { height -> -height } + fadeOut()).using(SizeTransform(clip = false))
-                                    }, label = "pctAnim"
+                                            slideOutVertically { height -> -height } + fadeOut()).using(SizeTransform(clip = false))
+                                    },
+                                    label = "pctAnim"
                                 ) { targetPct ->
-                                    Text("$targetPct%", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Black)
+                                    Text(
+                                        text = "$targetPct%",
+                                        color = Color.White,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Black
+                                    )
                                 }
                             }
-                            
+
                             if (onCalendarClick != null) {
-                                IconButton(
-                                    onClick = onCalendarClick,
+                                val calInteraction = remember { MutableInteractionSource() }
+                                val calPressed by calInteraction.collectIsPressedAsState()
+                                val calScale by animateFloatAsState(
+                                    targetValue = if (calPressed) 0.86f else 1f,
+                                    animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium),
+                                    label = "calBtnScale"
+                                )
+                                Surface(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onCalendarClick()
+                                    },
+                                    interactionSource = calInteraction,
+                                    shape = CircleShape,
+                                    color = Color.White.copy(alpha = if (calPressed) 0.28f else 0.16f),
                                     modifier = Modifier
-                                        .size(32.dp)
-                                        .offset(x = 10.dp, y = (-10).dp)
+                                        .size(36.dp)
+                                        .graphicsLayer {
+                                            scaleX = calScale
+                                            scaleY = calScale
+                                        }
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.CalendarMonth, 
-                                        contentDescription = "Calendario", 
-                                        tint = Color.White.copy(alpha = 0.9f),
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CalendarMonth,
+                                            contentDescription = "Calendario",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -281,41 +455,137 @@ fun MedidorDeMetaPremium(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Box(modifier = Modifier.clickable { showMetaDialog = true }) {
-                                Text("META: ${currencyFormat.format(metaDelDia)}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val etiquetaMeta = when {
+                                metaCalculando -> "META INTELIGENTE: calculando..."
+                                esMetaInteligente -> "META INTELIGENTE: ${currencyFormat.format(metaDelDia)}"
+                                metaDelDia <= 0.0 && !permitirEditarMeta -> "META INTELIGENTE: Sin meta hoy"
+                                else -> "META: ${currencyFormat.format(metaDelDia)}"
                             }
-                            Text("FALTA: ${currencyFormat.format(falta)}", color = Color.White.copy(0.9f), fontSize = 11.sp, fontWeight = FontWeight.Black)
+                            if (permitirEditarMeta && onUpdateMeta != null) {
+                                Box(modifier = Modifier.clickable { showMetaDialog = true }) {
+                                    Text(
+                                        text = etiquetaMeta,
+                                        color = Color.White,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                ) {
+                                    if (esMetaInteligente || metaCalculando || metaDelDia <= 0.0) {
+                                        Icon(
+                                            imageVector = Icons.Default.AutoGraph,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = if (metaCalculando) glowAlpha else 1f),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                    }
+                                    Text(
+                                        text = etiquetaMeta,
+                                        color = Color.White.copy(alpha = if (metaCalculando) (0.72f + glowAlpha * 0.28f) else 1f),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (!metaCalculando && metaDelDia > 0.0) {
+                                Spacer(Modifier.width(8.dp))
+                                AnimatedContent(
+                                    targetState = "FALTA: ${currencyFormat.format(falta)}",
+                                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                                    label = "faltaAnim"
+                                ) { txtFalta ->
+                                    Text(
+                                        text = txtFalta,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Black,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(14.dp).clip(CircleShape).background(Color.Black.copy(0.2f))) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(animatedProgress.value)
-                                    .fillMaxHeight()
-                                    .clip(CircleShape)
-                                    .background(Brush.horizontalGradient(listOf(Color.White.copy(0.7f), Color.White, Color.White.copy(0.7f))))
-                            )
+
+                        Spacer(modifier = Modifier.height(7.dp))
+
+                        // Barra de progreso con brillo en la punta
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(12.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.22f))
+                        ) {
+                            if (animatedProgress > 0.005f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(animatedProgress)
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    Color.White.copy(alpha = 0.72f),
+                                                    Color.White,
+                                                    Color(0xFFFFF8E1)
+                                                )
+                                            )
+                                        )
+                                ) {
+                                    // Destello luminoso en la punta de avance
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .padding(end = 2.dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = glowAlpha))
+                                    )
+                                }
+                            }
                         }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color.White.copy(0.12f)).padding(vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White.copy(alpha = 0.13f))
+                            .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(modifier = Modifier.weight(1f).clickable { showClientesDialog = true }) {
-                            StatItem("CLIENTES", "$clientesVisitados/$totalClientes")
+                        if (permitirEditarMeta && onUpdateClientes != null) {
+                            Box(modifier = Modifier.weight(1f).clickable { showClientesDialog = true }) {
+                                StatItem("CLIENTES", "$clientesVisitados/$totalClientes")
+                            }
+                        } else {
+                            Box(modifier = Modifier.weight(1f)) {
+                                StatItem("CLIENTES", "$clientesVisitados/$totalClientes")
+                            }
                         }
-                        Box(modifier = Modifier.width(1.dp).height(20.dp).background(Color.White.copy(0.2f)))
+                        Box(modifier = Modifier.width(1.dp).height(20.dp).background(Color.White.copy(alpha = 0.22f)))
                         Box(modifier = Modifier.weight(1f)) {
                             StatItem("TICKET PROM.", currencyFormat.format(ticketPromedio))
                         }
-                        Box(modifier = Modifier.width(1.dp).height(20.dp).background(Color.White.copy(0.2f)))
+                        Box(modifier = Modifier.width(1.dp).height(20.dp).background(Color.White.copy(alpha = 0.22f)))
                         Box(modifier = Modifier.weight(1f)) {
-                            if (avance >= metaDelDia) StatItem("ESTADO", "LOGRADO")
-                            else StatItem("OBJETIVO", currencyFormat.format(ticketNecesario))
+                            if (esLogrado) StatItem("ESTADO", "LOGRADO")
+                            else StatItem("OBJETIVO", if (metaCalculando) "..." else currencyFormat.format(ticketNecesario))
                         }
                     }
                 }
@@ -323,12 +593,12 @@ fun MedidorDeMetaPremium(
         }
     }
 
-    if (showMetaDialog) {
+    if (permitirEditarMeta && showMetaDialog && onUpdateMeta != null) {
         EditValueDialog("Ajustar Meta", metaDelDia.toString(), { showMetaDialog = false }) {
             onUpdateMeta(it.toDoubleOrNull() ?: metaDelDia); showMetaDialog = false
         }
     }
-    if (showClientesDialog) {
+    if (permitirEditarMeta && showClientesDialog && onUpdateClientes != null) {
         EditValueDialog("Total Clientes", totalClientes.toString(), { showClientesDialog = false }) {
             onUpdateClientes(it.toDoubleOrNull()?.toInt() ?: totalClientes); showClientesDialog = false
         }
@@ -338,9 +608,32 @@ fun MedidorDeMetaPremium(
 @Composable
 fun StatItem(label: String, value: String) {
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = Color.White.copy(0.8f), fontSize = 10.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.80f),
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp,
+            textAlign = TextAlign.Center
+        )
         Spacer(modifier = Modifier.height(2.dp))
-        Text(value, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black, textAlign = TextAlign.Center, maxLines = 1)
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = {
+                (slideInVertically { it / 2 } + fadeIn(tween(180)))
+                    .togetherWith(slideOutVertically { -it / 2 } + fadeOut(tween(140)))
+            },
+            label = "statValueAnim"
+        ) { targetVal ->
+            Text(
+                text = targetVal,
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Black,
+                textAlign = TextAlign.Center,
+                maxLines = 1
+            )
+        }
     }
 }
 

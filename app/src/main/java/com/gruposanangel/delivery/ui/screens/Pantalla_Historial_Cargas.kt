@@ -414,110 +414,14 @@ fun PantallaHistorialCargas(
         )
     }
 
-    if (showDateRangePicker) {
-        val utcStart = remember(uiState.fechaInicio) {
-            if (uiState.fechaInicio > 0) {
-                val cal = Calendar.getInstance().apply { timeInMillis = uiState.fechaInicio }
-                Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-                    set(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }.timeInMillis
-            } else null
-        }
-        val utcEnd = remember(uiState.fechaFin) {
-            if (uiState.fechaFin > 0) {
-                val cal = Calendar.getInstance().apply { timeInMillis = uiState.fechaFin }
-                Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-                    set(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }.timeInMillis
-            } else null
-        }
-
-        val dateRangePickerState = rememberDateRangePickerState(
-            initialSelectedStartDateMillis = utcStart, 
-            initialSelectedEndDateMillis = utcEnd
-        )
-        val isDark = ThemeConfig.isActuallyDark
-        
-        DeliveryTheme(darkTheme = isDark) {
-            DatePickerDialog(
-                onDismissRequest = { showDateRangePicker = false }, 
-                confirmButton = { 
-                    Button(
-                        onClick = {
-                            val start = dateRangePickerState.selectedStartDateMillis
-                            val end = dateRangePickerState.selectedEndDateMillis
-                            if (start != null) {
-                                // 🛡️ CORRECCIÓN DE DESFASE: Convertir UTC a Local conservando el día visual
-                                val calUtc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = start }
-                                val calI = Calendar.getInstance().apply {
-                                    set(calUtc.get(Calendar.YEAR), calUtc.get(Calendar.MONTH), calUtc.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
-                                    set(Calendar.MILLISECOND, 0)
-                                }
-                                val i = calI.timeInMillis
-
-                                val f = if (end != null) {
-                                    val calUtcEnd = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = end }
-                                    val calF = Calendar.getInstance().apply {
-                                        set(calUtcEnd.get(Calendar.YEAR), calUtcEnd.get(Calendar.MONTH), calUtcEnd.get(Calendar.DAY_OF_MONTH), 23, 59, 59)
-                                        set(Calendar.MILLISECOND, 999)
-                                    }
-                                    calF.timeInMillis
-                                } else {
-                                    i + 86399999L
-                                }
-                                vm.actualizarFechas(i, f)
-                            }
-                            showDateRangePicker = false
-                        }, 
-                        colors = ButtonDefaults.buttonColors(containerColor = DelisaRed), 
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("APLICAR", fontWeight = FontWeight.ExtraBold, color = Color.White) } 
-                }, 
-                dismissButton = { 
-                    TextButton(onClick = { showDateRangePicker = false }) { 
-                        Text("CANCELAR", color = MaterialTheme.colorScheme.onSurfaceVariant) 
-                    } 
-                },
-                colors = DatePickerDefaults.colors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            ) {
-                DateRangePicker(
-                    state = dateRangePickerState,
-                    title = { Text("PERIODO", modifier = Modifier.padding(16.dp), fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface) },
-                    headline = {
-                        val s = dateRangePickerState.selectedStartDateMillis; val e = dateRangePickerState.selectedEndDateMillis
-                        // 🔥 USAR UTC PARA EL HEADLINE: Para que el texto coincida con los días marcados
-                        val fmtUtc = SimpleDateFormat("dd/MM/yyyy", Locale("es", "MX")).apply { timeZone = TimeZone.getTimeZone("UTC") }
-                        val text = if (s != null && e != null) "${fmtUtc.format(Date(s))} - ${fmtUtc.format(Date(e))}" else "Selecciona Rango"
-                        Text(text, modifier = Modifier.padding(horizontal = 16.dp), fontWeight = FontWeight.Black, color = DelisaRed, fontSize = 18.sp)
-                    },
-                    showModeToggle = false,
-                    modifier = Modifier.weight(1f),
-                    colors = DatePickerDefaults.colors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        titleContentColor = MaterialTheme.colorScheme.onSurface,
-                        headlineContentColor = DelisaRed,
-                        selectedDayContainerColor = DelisaRed,
-                        selectedDayContentColor = Color.White,
-                        dayInSelectionRangeContainerColor = DelisaRed.copy(alpha = 0.15f),
-                        dayInSelectionRangeContentColor = DelisaRed,
-                        todayContentColor = DelisaRed,
-                        todayDateBorderColor = DelisaRed,
-                        navigationContentColor = MaterialTheme.colorScheme.onSurface,
-                        weekdayContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        subheadContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        yearContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        currentYearContentColor = DelisaRed,
-                        selectedYearContainerColor = DelisaRed,
-                        selectedYearContentColor = Color.White
-                    )
-                )
-            }
-        }
-    }
+    com.gruposanangel.delivery.ui.components.DelisaDateRangePickerSheet(
+        show = showDateRangePicker,
+        onDismissRequest = { showDateRangePicker = false },
+        initialStartDateMillis = uiState.fechaInicio,
+        initialEndDateMillis = uiState.fechaFin,
+        titulo = "FILTRAR POR FECHA",
+        onDateRangeSelected = { i, f -> vm.actualizarFechas(i, f) }
+    )
 }
 
 @Composable

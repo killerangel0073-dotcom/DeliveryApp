@@ -12,8 +12,10 @@ exports.notificarNuevaVenta = onDocumentCreated("ventas/{ventaId}", async (event
         return null;
     }
 
-    const { clienteId, vendedorId, total, clienteNombre } = nuevaVenta;
+    const { clienteId, vendedorId, total, clienteNombre, motivoVisita } = nuevaVenta;
     const montoTotal = total || 0;
+    const motivoLimpio = typeof motivoVisita === "string" ? motivoVisita.trim() : "";
+    const esSinVenta = montoTotal <= 0 && motivoLimpio.length > 0;
 
     const montoFormateado = new Intl.NumberFormat('es-MX', {
         style: 'currency',
@@ -78,17 +80,26 @@ exports.notificarNuevaVenta = onDocumentCreated("ventas/{ventaId}", async (event
         const tokensUnicos = [...new Set(tokens)].filter(t => t);
         if (tokensUnicos.length === 0) return null;
 
-        // 4. CONSTRUCCIÓN DEL MENSAJE PREMIUM (Agrupando lo mejor de ambos mundos)
+        // 4. CONSTRUCCIÓN DEL MENSAJE (Diferenciando Venta vs Visita sin Venta)
+        const tituloNotif = esSinVenta
+            ? `🚫 SIN VENTA: ${nombreRuta}`
+            : `💰 VENTA: ${nombreRuta}`;
+
+        const cuerpoNotif = esSinVenta
+            ? `👤 Cliente: ${clienteNombre}\n📝 Motivo: ${motivoLimpio}\n🚚 Vendedor: ${nombreVendedor}`
+            : `👤 Cliente: ${clienteNombre}\n💵 Total: ${montoFormateado}\n🚚 Vendedor: ${nombreVendedor}`;
+
         const message = {
             notification: {
-                title: `💰 VENTA: ${nombreRuta}`,
-                body: `👤 Cliente: ${clienteNombre}\n💵 Total: ${montoFormateado}\n🚚 Vendedor: ${nombreVendedor}`,
+                title: tituloNotif,
+                body: cuerpoNotif,
             },
             data: {
-                tipo: "VENTA_NUEVA",
+                tipo: esSinVenta ? "VISITA_SIN_VENTA" : "VENTA_NUEVA",
                 ventaId: ventaIdFirestore.toString(),
                 ventaIdLocal: nuevaVenta.localId ? nuevaVenta.localId.toString() : "0",
                 monto: montoTotal.toString(),
+                motivoVisita: motivoLimpio,
                 nombreRuta: nombreRuta,
                 vendedor: nombreVendedor,
                 imagen: urlImagenFinal,
@@ -97,7 +108,7 @@ exports.notificarNuevaVenta = onDocumentCreated("ventas/{ventaId}", async (event
             android: {
                 priority: "high",
                 notification: {
-                    channelId: "ventas_v3",
+                    channelId: esSinVenta ? "default_v3" : "ventas_v3",
                     ...(urlImagenFinal ? { image: urlImagenFinal } : {})
                 }
             },
@@ -105,7 +116,7 @@ exports.notificarNuevaVenta = onDocumentCreated("ventas/{ventaId}", async (event
         };
 
         const response = await getMessaging().sendEachForMulticast(message);
-        console.log(`[Venta ${ventaIdFirestore}] Notificación enviada. Éxito: ${response.successCount}, Fallos: ${response.failureCount}`);
+        console.log(`[${esSinVenta ? "SinVenta" : "Venta"} ${ventaIdFirestore}] Notificación enviada. Éxito: ${response.successCount}, Fallos: ${response.failureCount}`);
 
         return null;
 

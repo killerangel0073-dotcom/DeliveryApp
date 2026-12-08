@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.gruposanangel.delivery.RepositoryUsuario
 import com.gruposanangel.delivery.utilidades.FcmUtils
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -22,6 +23,7 @@ class LoginViewModel(private val usuarioRepository: RepositoryUsuario) : ViewMod
 
     private val _uiState = MutableStateFlow(LoginUiState())
     val uiState: StateFlow<LoginUiState> = _uiState.asStateFlow()
+    private var loginJob: Job? = null
 
     // checkUserSession se elimina porque la sesión ahora se gestiona 
     // de forma centralizada y reactiva en MainActivity.kt
@@ -31,10 +33,11 @@ class LoginViewModel(private val usuarioRepository: RepositoryUsuario) : ViewMod
             _uiState.update { it.copy(errorMessage = "Por favor, llena todos los campos") }
             return
         }
+        if (loginJob?.isActive == true) return
 
-        _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+        _uiState.update { it.copy(isLoading = true, errorMessage = null, loginSuccess = false) }
 
-        viewModelScope.launch {
+        loginJob = viewModelScope.launch {
             try {
                 // 1. Autenticación en Firebase
                 val uid = usuarioRepository.login(email, password)
@@ -54,9 +57,23 @@ class LoginViewModel(private val usuarioRepository: RepositoryUsuario) : ViewMod
                     is com.google.firebase.auth.FirebaseAuthInvalidCredentialsException -> "Usuario o contraseña incorrectos"
                     else -> "Error: ${e.message}"
                 }
-                _uiState.update { it.copy(isLoading = false, errorMessage = message) }
+                _uiState.update { it.copy(isLoading = false, loginSuccess = false, errorMessage = message) }
             }
         }
+    }
+
+    /**
+     * Limpia el estado residual de un inicio de sesión anterior cuando se vuelve
+     * a mostrar PantallaLoginPro tras cerrar sesión (evita que quede trabado en VERIFICANDO).
+     */
+    fun resetSiSesionCerrada() {
+        if (loginJob?.isActive != true && (_uiState.value.loginSuccess || _uiState.value.isLoading)) {
+            _uiState.value = LoginUiState()
+        }
+    }
+
+    fun consumeLoginSuccess() {
+        _uiState.update { it.copy(loginSuccess = false, isLoading = false) }
     }
 
     fun clearError() {

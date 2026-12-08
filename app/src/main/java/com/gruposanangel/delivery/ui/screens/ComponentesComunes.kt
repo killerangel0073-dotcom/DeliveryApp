@@ -102,8 +102,13 @@ fun PerfilVentaSelector(
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = if (isSelected) FontWeight.Black else FontWeight.Bold,
                             color = textColor,
-                            fontSize = 11.sp,
-                            letterSpacing = 0.5.sp
+                            fontSize = if (perfiles.size >= 4) 10.sp else 11.sp,
+                            lineHeight = 12.sp,
+                            letterSpacing = 0.4.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 4.dp)
                         )
                     }
                 }

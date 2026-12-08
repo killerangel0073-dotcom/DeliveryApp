@@ -100,7 +100,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 else "OPEN_NOTIFICACIONES"
             }
             "ARQUEO", "LIQUIDACION" -> "OPEN_DETALLE_ARQUEO"
-            "VENTA_NUEVA" -> "OPEN_VENTA_DETALLE"
+            "VENTA_NUEVA", "VISITA_SIN_VENTA" -> "OPEN_VENTA_DETALLE"
             "CLIENTE_NUEVA", "CLIENTE_NUEVO" -> "OPEN_CLIENTE_DETALLE"
             "JORNADA" -> "OPEN_DASHBOARD_ADMIN"
             else -> "OPEN_MAPA"

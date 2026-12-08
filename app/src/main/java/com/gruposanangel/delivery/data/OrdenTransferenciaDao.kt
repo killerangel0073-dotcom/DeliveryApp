@@ -29,4 +29,7 @@ interface OrdenTransferenciaDao {
 
     @Query("SELECT * FROM orden_transferencia_detalles WHERE ordenId = :ordenId")
     suspend fun obtenerDetallesPorOrden(ordenId: String): List<OrdenTransferenciaDetalleEntity>
+
+    @Query("SELECT * FROM ordenes_transferencia WHERE id = :ordenId LIMIT 1")
+    suspend fun obtenerOrdenPorId(ordenId: String): OrdenTransferenciaEntity?
 }

@@ -62,7 +62,7 @@ fun EditarClienteScreen(navController: NavController, clienteId: String, reposit
     
     val vm: EditarClienteViewModel? = if (!isPreview && repository != null) {
         val db = AppDatabase.getDatabase(context)
-        val repositoryRuta = RepositoryRuta(db.rutaDao(), db.clienteDao())
+        val repositoryRuta = RepositoryRuta(db.rutaDao(), db.clienteDao(), db.itinerarioDao())
         viewModel(factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T = EditarClienteViewModel(repository, repositoryRuta, clienteId) as T
@@ -126,14 +126,15 @@ fun EditarClienteContent(
     var telefono by remember(uiState.cliente) { mutableStateOf(TextFieldValue(uiState.cliente?.telefono ?: "")) }
     var correo by remember(uiState.cliente) { mutableStateOf(TextFieldValue(uiState.cliente?.correo ?: "")) }
     var tipoExhibidor by remember(uiState.cliente) { mutableStateOf(uiState.cliente?.tipoExhibidor ?: "No asignado") }
-    var rutaNombreSeleccionado by remember(uiState.cliente) { mutableStateOf(uiState.cliente?.rutaId) }
+    var rutaIdSeleccionado by remember(uiState.cliente) { mutableStateOf(uiState.cliente?.rutaId) }
     
     var expandedExhibidor by remember { mutableStateOf(false) }
     var expandedRuta by remember { mutableStateOf(false) }
 
     val isLoading = uiState.status is RegistroUiStatus.Loading
 
-    val textoRutaMostrado = uiState.listaRutas.find { it.nombre == rutaNombreSeleccionado }?.nombre ?: rutaNombreSeleccionado ?: "Sin ruta"
+    // Buscar el nombre de la ruta para mostrarlo, pero guardamos el ID
+    val textoRutaMostrado = uiState.listaRutas.find { it.id == rutaIdSeleccionado }?.nombre ?: rutaIdSeleccionado ?: "Sin ruta"
 
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -220,7 +221,7 @@ fun EditarClienteContent(
                                 DropdownMenuItem(
                                     text = { Text(ruta.nombre, color = MaterialTheme.colorScheme.onSurface) }, 
                                     onClick = { 
-                                        rutaNombreSeleccionado = ruta.nombre
+                                        rutaIdSeleccionado = ruta.id
                                         expandedRuta = false 
                                     }
                                 ) 
@@ -259,7 +260,7 @@ fun EditarClienteContent(
             }
 
             if (isLoading) { CircularProgressIndicator(color = DelisaRed) }
-            else { Button(onClick = { onGuardar(nombreNegocio.text, nombreDueno.text, telefono.text, correo.text, tipoExhibidor, rutaNombreSeleccionado) }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = DelisaRed)) { Text("GUARDAR CAMBIOS", fontWeight = FontWeight.ExtraBold) } }
+            else { Button(onClick = { onGuardar(nombreNegocio.text, nombreDueno.text, telefono.text, correo.text, tipoExhibidor, rutaIdSeleccionado) }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = DelisaRed)) { Text("GUARDAR CAMBIOS", fontWeight = FontWeight.ExtraBold) } }
         }
     }
 }

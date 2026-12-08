@@ -24,7 +24,10 @@ data class DetalleCargaUiState(
     val aceptadaExito: Boolean = false,
     val puestoTrabajo: String? = null, // 🔥 NUEVO: Para control de permisos
     val destinoAlmacen: String? = null, // 🔥 NUEVO: Para lógica de Huasteca
-    val origen: String? = null // 🔥 NUEVO: Para identificar Compra Producto
+    val origen: String? = null, // 🔥 NUEVO: Para identificar Compra Producto
+    val miAlmacenId: String? = null,
+    val miAlmacenNombre: String? = null,
+    val misAlmacenes: Set<String> = emptySet()
 )
 
 class DetalleCargaViewModel(
@@ -39,10 +42,110 @@ class DetalleCargaViewModel(
     private val db = FirebaseFirestore.getInstance()
 
     init {
-        // 🔥 Obtener el puesto de trabajo del usuario actual
+        // 🔥 Observar usuario local reactivamente y resolver almacenes desde Firestore como respaldo
         viewModelScope.launch {
-            val user = usuarioRepo.obtenerUsuarioActual()
-            _uiState.update { it.copy(puestoTrabajo = user?.puestoTrabajo) }
+            usuarioRepo.getUsuarioActual().collect { user ->
+                val almacenesLocales = buildSet {
+                    user?.ultimoAlmacenId?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    user?.ultimoAlmacenNombre?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    user?.almacenesConfig?.split(",")?.forEach { a ->
+                        a.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        puestoTrabajo = user?.puestoTrabajo ?: current.puestoTrabajo,
+                        miAlmacenId = user?.ultimoAlmacenId ?: current.miAlmacenId,
+                        miAlmacenNombre = user?.ultimoAlmacenNombre ?: current.miAlmacenNombre,
+                        misAlmacenes = current.misAlmacenes + almacenesLocales
+                    )
+                }
+            }
+        }
+        cargarAlmacenesDesdeNube()
+    }
+
+    private fun cargarAlmacenesDesdeNube() {
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid ?: return
+        viewModelScope.launch {
+            try {
+                var userDoc = db.collection("users").document(uid).get().await()
+                if (!userDoc.exists()) {
+                    userDoc = db.collection("users").whereEqualTo("uid", uid).get().await().documents.firstOrNull() ?: userDoc
+                }
+                if (!userDoc.exists()) return@launch
+
+                val almacenesNube = mutableSetOf<String>()
+                var idPrincipal: String? = null
+                var nombrePrincipal: String? = null
+
+                val puestoNube = userDoc.getString("puestoTrabajo")
+                userDoc.getString("ultimoAlmacenId")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    almacenesNube.add(it)
+                    idPrincipal = it
+                }
+                userDoc.getString("ultimoAlmacenNombre")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    almacenesNube.add(it)
+                    nombrePrincipal = it
+                }
+                (userDoc.get("almacenesAdicionales") as? List<*>)?.forEach { item ->
+                    (item as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { almacenesNube.add(it) }
+                }
+
+                when (val almUser = userDoc.get("almacenAsignado")) {
+                    is com.google.firebase.firestore.DocumentReference -> {
+                        almacenesNube.add(almUser.id)
+                        if (idPrincipal == null) idPrincipal = almUser.id
+                        val almSnap = try { almUser.get().await() } catch (_: Exception) { null }
+                        almSnap?.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                            almacenesNube.add(it)
+                            if (nombrePrincipal == null) nombrePrincipal = it
+                        }
+                    }
+                    is String -> if (almUser.isNotBlank()) {
+                        almacenesNube.add(almUser.trim())
+                        if (idPrincipal == null) idPrincipal = almUser.trim()
+                    }
+                }
+
+                val rutaRef = userDoc.getDocumentReference("rutaAsignada")
+                if (rutaRef != null) {
+                    val rutaSnap = try { rutaRef.get().await() } catch (_: Exception) { null }
+                    rutaSnap?.getString("almacenNombre")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        almacenesNube.add(it)
+                        if (nombrePrincipal == null) nombrePrincipal = it
+                    }
+                    when (val almRaw = rutaSnap?.get("almacenAsignado")) {
+                        is com.google.firebase.firestore.DocumentReference -> {
+                            almacenesNube.add(almRaw.id)
+                            if (idPrincipal == null) idPrincipal = almRaw.id
+                            val almSnap = try { almRaw.get().await() } catch (_: Exception) { null }
+                            almSnap?.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                almacenesNube.add(it)
+                                if (nombrePrincipal == null) nombrePrincipal = it
+                            }
+                        }
+                        is String -> if (almRaw.isNotBlank()) {
+                            almacenesNube.add(almRaw.trim())
+                            if (idPrincipal == null) idPrincipal = almRaw.trim()
+                        }
+                    }
+                }
+
+                inventarioRepo.getAlmacenVendedor(uid)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    almacenesNube.add(it)
+                    if (nombrePrincipal == null) nombrePrincipal = it
+                }
+
+                _uiState.update { current ->
+                    current.copy(
+                        puestoTrabajo = current.puestoTrabajo ?: puestoNube,
+                        miAlmacenId = current.miAlmacenId ?: idPrincipal,
+                        miAlmacenNombre = current.miAlmacenNombre ?: nombrePrincipal,
+                        misAlmacenes = current.misAlmacenes + almacenesNube
+                    )
+                }
+            } catch (_: Exception) { }
         }
     }
 
@@ -53,6 +156,7 @@ class DetalleCargaViewModel(
                 // 🔥 PRIORIDAD 1: Buscar en Room (Caché Local)
                 val detallesLocales = inventarioRepo.obtenerDetallesOrdenLocal(cargaId)
                 if (detallesLocales.isNotEmpty()) {
+                    val ordenLocal = inventarioRepo.obtenerOrdenLocal(cargaId)
                     val productosCompletos = detallesLocales.map { item ->
                         val pLocal = productoDao.getProductoById(item.productoId)
                         Plantilla_Producto(
@@ -67,7 +171,23 @@ class DetalleCargaViewModel(
                     }.sortedWith(compareBy<Plantilla_Producto>({ it.categoria }, { it.nombre }))
 
                     // Como tenemos los productos, apagamos el loading de inmediato
-                    _uiState.update { it.copy(isLoading = false, productos = productosCompletos) }
+                    _uiState.update { current ->
+                        current.copy(
+                            isLoading = false,
+                            productos = productosCompletos,
+                            destinoAlmacen = ordenLocal?.destino ?: current.destinoAlmacen,
+                            origen = ordenLocal?.origen ?: current.origen,
+                            carga = ordenLocal?.let { ord ->
+                                Plantila_carga(
+                                    id = ord.id,
+                                    nombreCarga = "Carga desde ${ord.origen.ifBlank { "Almacén" }}",
+                                    aceptada = ord.estado == "COMPLETADA" || ord.estado == "ACEPTADA",
+                                    fecha = java.util.Date(ord.timestamp),
+                                    estado = ord.estado
+                                )
+                            } ?: current.carga
+                        )
+                    }
                     
                     // Disparar sync silencioso para actualizar info adicional (fecha, estado, etc)
                     actualizarInfoAdicionalFirestore(cargaId)
@@ -208,7 +328,11 @@ class DetalleCargaViewModel(
                     val nombreAlmacen = if (esCompra) {
                         state.destinoAlmacen ?: "Almacen Huasteca"
                     } else {
-                        inventarioRepo.getAlmacenVendedor(uid) ?: "Almacen Principal"
+                        inventarioRepo.getAlmacenVendedor(uid)
+                            ?: state.destinoAlmacen?.takeIf { it.isNotBlank() }
+                            ?: state.miAlmacenNombre
+                            ?: state.miAlmacenId
+                            ?: "Almacen Principal"
                     }
 
                     state.productos.forEach { p ->

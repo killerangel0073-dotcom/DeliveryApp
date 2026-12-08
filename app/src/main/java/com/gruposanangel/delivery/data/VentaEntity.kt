@@ -30,6 +30,13 @@ data class VentaEntity(
     val longitudVenta: Double = 0.0,
     val fueraDeRango: Boolean = false,
     val fotoEvidenciaVisita: String? = null,
+    val distanciaAlClienteMetros: Float = -1f,
+    val precisionGpsMetros: Float = -1f,
+    val tiempoPermanenciaSeg: Long = 0L,
+    val horaLlegadaLocal: Long = 0L,
+    val origenValidacion: String = "NO_VERIFICADO",
+    val alertaMockGps: Boolean = false,
+    val visitaId: String? = null,
 
     val sincronizado: Boolean,
     val firestoreId: String? = null,

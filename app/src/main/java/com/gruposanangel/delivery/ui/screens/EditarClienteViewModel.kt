@@ -128,12 +128,12 @@ class EditarClienteViewModel(
                     original.itinerarios
                 }
 
-                // 3. Crear Entidad Actualizada
+                // 3. Crear Entidad Actualizada (Limpiando espacios extras)
                 val clienteActualizado = original.copy(
-                    nombreNegocio = nombreNegocio,
-                    nombreDueno = nombreDueno,
-                    telefono = telefono,
-                    correo = correo,
+                    nombreNegocio = nombreNegocio.trim(),
+                    nombreDueno = nombreDueno.trim(),
+                    telefono = telefono.trim(),
+                    correo = correo.trim(),
                     tipoExhibidor = tipoExhibidor,
                     rutaId = rutaId,
                     itinerarios = itinerariosActualizados,
@@ -147,12 +147,17 @@ class EditarClienteViewModel(
                     repository.guardarLocal(clienteActualizado)
                 }
 
-                // 4. Sincronizar
-                viewModelScope.launch(Dispatchers.IO) {
+                // 5. Sincronizar y ESPERAR confirmación de la Nube
+                val exitoSync = withContext(Dispatchers.IO) {
                     repository.sincronizarConFirebase(context)
                 }
 
-                _uiState.update { it.copy(status = RegistroUiStatus.Success(clienteId)) }
+                if (exitoSync) {
+                    _uiState.update { it.copy(status = RegistroUiStatus.Success(clienteId)) }
+                } else {
+                    // Si falla la nube, notificamos pero no cerramos la pantalla para que el usuario pueda reintentar
+                    _uiState.update { it.copy(status = RegistroUiStatus.Error("Guardado localmente, pero no se pudo subir a la nube. Verifique su conexión y reintente.")) }
+                }
 
             } catch (e: Exception) {
                 _uiState.update { it.copy(status = RegistroUiStatus.Error("Error: ${e.message}")) }

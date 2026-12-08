@@ -3,30 +3,44 @@ package com.gruposanangel.delivery
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
-import com.google.accompanist.systemuicontroller.rememberSystemUiController
+import androidx.work.WorkManager
 import com.google.firebase.FirebaseApp
-import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.auth.FirebaseAuth
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -36,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.HistoryToggleOff
 import androidx.compose.material.icons.filled.Dangerous
 import androidx.compose.material3.*
@@ -58,7 +73,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.tasks.await
 import org.json.JSONObject
 
-class MainActivity : ComponentActivity(), SensorEventListener {
+class MainActivity : ComponentActivity() {
 
     private lateinit var usuarioDao: UsuarioDao
     private lateinit var repositoryUsuario: RepositoryUsuario
@@ -67,38 +82,40 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var repository: RepositoryCliente
     private lateinit var syncManager: SyncManager
     private var syncJob: Job? = null
+    private var immediateSyncJob: Job? = null
     private var locationServiceStarted = false
     private var statusListener: com.google.firebase.firestore.ListenerRegistration? = null
+    private var isLoggingOut by mutableStateOf(false)
 
-    private lateinit var sensorManager: SensorManager
-    private var lightSensor: Sensor? = null
+    private lateinit var lightThemeController: AmbientLightThemeController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        lightSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
-        
+
         ThemeConfig.loadTheme(this)
+        lightThemeController = AmbientLightThemeController(this) { isDark ->
+            ThemeConfig.updateSensorDark(isDark)
+        }
+        ThemeConfig.hasLightSensor.value = lightThemeController.hasLightSensor
+        lightThemeController.setAutoEnabled(ThemeConfig.isAutoMode)
         com.gruposanangel.delivery.utilidades.TimeManager.init(this)
         scheduleSyncWorkers(this)
         try {
             FirebaseApp.initializeApp(this)
-            if (com.gruposanangel.delivery.utilidades.GoogleServicesUtils.isGooglePlayServicesAvailable(this)) {
-                // En dispositivos con Google, podríamos usar PlayIntegrity en el futuro
-                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
-            } else {
-                // En Huawei/Sin GMS, forzamos modo Debug o simplemente inicializamos sin Integrity para evitar crash
-                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
-            }
         } catch (e: Exception) {
-            Log.e("INIT", "⚠️ Error en inicialización de Firebase/AppCheck: ${e.message}")
+            Log.e("INIT", "⚠️ Error en inicialización de Firebase: ${e.message}")
         }
 
         val db = AppDatabase.getDatabase(this)
         usuarioDao = db.usuarioDao(); repositoryUsuario = RepositoryUsuario(FirebaseDataSource(), usuarioDao)
         repository = RepositoryCliente(db.clienteDao())
-        inventarioRepo = RepositoryInventario(FirebaseDataSource(), db.productoDao(), db.VentaDao(), db.movimientoInventarioDao())
+        inventarioRepo = RepositoryInventario(
+            FirebaseDataSource(),
+            db.productoDao(),
+            db.VentaDao(),
+            db.movimientoInventarioDao(),
+            db.ordenTransferenciaDao()
+        )
         ventaRepository = VentaRepository(db.VentaDao(), db.productoDao())
 
         syncManager = SyncManager(
@@ -112,9 +129,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         WindowCompat.setDecorFitsSystemWindows(window, true)
         setContent {
+            val isAutoTheme = ThemeConfig.isDarkTheme.value == null
+            LaunchedEffect(isAutoTheme) {
+                lightThemeController.setAutoEnabled(isAutoTheme)
+            }
+
             DeliveryTheme {
                 val usuarioActual by repositoryUsuario.getUsuarioActual().collectAsState(initial = null)
-                val context = LocalContext.current; val sysUI = rememberSystemUiController()
+                val context = LocalContext.current
                 
                 var initialCheckDone by remember { mutableStateOf(false) }
                 val firebaseUser = remember { FirebaseAuth.getInstance().currentUser }
@@ -145,7 +167,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     if (tipo != null || ventaId != null || ordenId != null || refId != null || (i?.action != null && i.action != Intent.ACTION_MAIN)) {
                         navAction = when {
                             tipo == "JORNADA" -> "OPEN_DASHBOARD_ADMIN"
-                            tipo == "VENTA_NUEVA" || (!ventaId.isNullOrEmpty() && ventaId != "0") -> "OPEN_VENTA_DETALLE"
+                            tipo == "VENTA_NUEVA" || tipo == "VISITA_SIN_VENTA" || (!ventaId.isNullOrEmpty() && ventaId != "0") -> "OPEN_VENTA_DETALLE"
                             tipo == "CARGA_NUEVA" && (ordenId != null || refId != null) -> "OPEN_DETALLE_CARGA"
                             tipo == "ARQUEO" || tipo == "LIQUIDACION" -> "OPEN_DETALLE_ARQUEO"
                             tipo == "CLIENTE_NUEVO" -> "OPEN_CLIENTE_DETALLE"
@@ -184,14 +206,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         .addSnapshotListener { snapshot, _ -> appGlobalBloqueada = snapshot?.getBoolean("bloqueada") ?: false }
                 }
 
-                LaunchedEffect(usuarioActual?.uid, appGlobalBloqueada) {
+                LaunchedEffect(usuarioActual?.uid, appGlobalBloqueada, isLoggingOut) {
+                    if (isLoggingOut) {
+                        statusListener?.remove()
+                        statusListener = null
+                        return@LaunchedEffect
+                    }
                     val uid = usuarioActual?.uid ?: FirebaseAuth.getInstance().currentUser?.uid
                     if (uid != null) {
                         statusListener?.remove()
                         statusListener = FirebaseFirestore.getInstance().collection("users").document(uid)
                             .addSnapshotListener { snapshot, _ ->
+                                if (isLoggingOut) return@addSnapshotListener
                                 if (snapshot != null && snapshot.exists()) {
                                     lifecycleScope.launch(Dispatchers.IO) {
+                                        if (isLoggingOut || FirebaseAuth.getInstance().currentUser?.uid != uid) return@launch
                                         try { repositoryUsuario.syncUsuario(this@MainActivity, uid) } catch (_: Exception) {}
                                     }
 
@@ -214,95 +243,144 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     } else {
                         blockReason = if (appGlobalBloqueada) "GLOBAL_BLOCK" else null
                         statusListener?.remove()
+                        statusListener = null
                     }
                 }
 
-                SideEffect { 
-                    sysUI.setSystemBarsColor(if (initialCheckDone) DelisaRed else Color.White, darkIcons = !initialCheckDone)
-                    sysUI.setNavigationBarColor(Color.Black, darkIcons = true) 
-                }
-
-                if (!initialCheckDone) {
-                    // 🔹 Caja vacía para una transición invisible desde el splash del sistema
-                    Box(Modifier.fillMaxSize().background(Color.White))
-                } else if (blockReason != null) {
-                    Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
-                        if (blockReason == "ACCOUNT_DISABLED" || blockReason == "GLOBAL_BLOCK") {
-                            Image(painter = painterResource(id = R.drawable.appbloqueada), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-                        } else {
+                Box(Modifier.fillMaxSize()) {
+                    if (!initialCheckDone) {
+                        // 🔹 Fondo acorde al tema actual para evitar destello blanco en modo oscuro
+                        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+                    } else if (blockReason != null) {
+                        Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
+                            if (blockReason == "ACCOUNT_DISABLED" || blockReason == "GLOBAL_BLOCK") {
+                                Image(painter = painterResource(id = R.drawable.appbloqueada), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
+                                    Icon(Icons.Default.Dangerous, null, tint = DelisaRed, modifier = Modifier.size(100.dp))
+                                    Spacer(Modifier.height(24.dp))
+                                    Text("LICENCIA VENCIDA", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                    Spacer(Modifier.height(16.dp))
+                                    Text("Tu licencia de conducir ha expirado. Por seguridad y cumplimiento legal, no puedes iniciar jornada hasta que un administrador valide tu nueva licencia.", color = Color.LightGray, textAlign = TextAlign.Center, fontSize = 16.sp)
+                                    Spacer(Modifier.height(40.dp))
+                                    Text("Contacta a tu supervisor para la actualización.", color = DelisaRed, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    } else if (showTimeError || (needsSync && usuarioActual != null)) {
+                        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background), Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
-                                Icon(Icons.Default.Dangerous, null, tint = DelisaRed, modifier = Modifier.size(100.dp))
+                                Icon(Icons.Default.HistoryToggleOff, null, tint = DelisaRed, modifier = Modifier.size(80.dp))
                                 Spacer(Modifier.height(24.dp))
-                                Text("LICENCIA VENCIDA", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                Text("CONFIGURACIÓN DE HORA INCORRECTA", fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onBackground, textAlign = TextAlign.Center)
                                 Spacer(Modifier.height(16.dp))
-                                Text("Tu licencia de conducir ha expirado. Por seguridad y cumplimiento legal, no puedes iniciar jornada hasta que un administrador valide tu nueva licencia.", color = Color.LightGray, textAlign = TextAlign.Center, fontSize = 16.sp)
-                                Spacer(Modifier.height(40.dp))
-                                Text("Contacta a tu supervisor para la actualización.", color = DelisaRed, fontWeight = FontWeight.Bold)
+                                Text(if (showTimeError) "Para continuar, debes activar la 'Hora Automática' en los ajustes de tu teléfono." else "Se requiere conexión a internet para validar el reloj del sistema.", color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, fontSize = 14.sp)
+                                Spacer(Modifier.height(32.dp))
+                                Button(onClick = { 
+                                    if (showTimeError) { context.startActivity(Intent(android.provider.Settings.ACTION_DATE_SETTINGS)) } 
+                                    else { showTimeError = !timeManager.esHoraAutomaticaActivada(context); needsSync = timeManager.requiereSincronizacion(); if (!showTimeError && needsSync) iniciarSincronizacionInmediata() }
+                                }, colors = ButtonDefaults.buttonColors(containerColor = DelisaRed), shape = RoundedCornerShape(12.dp)) { Text(if (showTimeError) "IR A AJUSTES" else "REINTENTAR", fontWeight = FontWeight.Bold) }
+                            }
+                        }
+                    } else {
+                        Box(Modifier.fillMaxSize().background(DelisaRed)) {
+                            HardLockPermissionWrapper(
+                                onLockActive = {
+                                    try { stopService(Intent(context, LocationService::class.java)) } catch (_: Exception) { }
+                                    locationServiceStarted = false
+                                    syncJob?.cancel(); syncJob = null
+                                },
+                                onLockCleared = {
+                                    if (!isLoggingOut) {
+                                        if (syncJob == null) syncJob = startForegroundSyncLoop()
+                                        iniciarSincronizacionInmediata()
+                                    }
+                                }
+                            ) {
+                                LaunchedEffect(
+                                    usuarioActual?.uid,
+                                    usuarioActual?.ultimaRutaId,
+                                    usuarioActual?.puestoTrabajo,
+                                    isLoggingOut
+                                ) {
+                                    if (!isLoggingOut) {
+                                        startLocationService(usuarioActual)
+                                    }
+                                }
+                                LaunchedEffect(usuarioActual?.uid, isLoggingOut) {
+                                    if (!isLoggingOut && usuarioActual != null) {
+                                        if (syncJob == null) syncJob = startForegroundSyncLoop()
+                                        iniciarSincronizacionInmediata()
+                                    }
+                                }
+                                if (usuarioActual != null) { 
+                                    Navegador(repository = repository, onLogout = { cerrarSesion(context) }, intentAction = navAction, intentExtras = navExtras)
+                                    if (navAction != null) { navAction = null; navExtras = null }
+                                } else {
+                                    PantallaLoginPro {
+                                        if (syncJob == null) syncJob = startForegroundSyncLoop()
+                                        iniciarSincronizacionInmediata()
+                                    }
+                                }
                             }
                         }
                     }
-                } else if (showTimeError || (needsSync && usuarioActual != null)) {
-                    Box(Modifier.fillMaxSize().background(Color.White), Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
-                            Icon(Icons.Default.HistoryToggleOff, null, tint = DelisaRed, modifier = Modifier.size(80.dp))
-                            Spacer(Modifier.height(24.dp))
-                            Text("CONFIGURACIÓN DE HORA INCORRECTA", fontWeight = FontWeight.Black, color = Color.Black, textAlign = TextAlign.Center)
-                            Spacer(Modifier.height(16.dp))
-                            Text(if (showTimeError) "Para continuar, debes activar la 'Hora Automática' en los ajustes de tu teléfono." else "Se requiere conexión a internet para validar el reloj del sistema.", color = Color.Gray, textAlign = TextAlign.Center, fontSize = 14.sp)
-                            Spacer(Modifier.height(32.dp))
-                            Button(onClick = { 
-                                if (showTimeError) { context.startActivity(Intent(android.provider.Settings.ACTION_DATE_SETTINGS)) } 
-                                else { showTimeError = !timeManager.esHoraAutomaticaActivada(context); needsSync = timeManager.requiereSincronizacion(); if (!showTimeError && needsSync) iniciarSincronizacionInmediata() }
-                            }, colors = ButtonDefaults.buttonColors(containerColor = DelisaRed), shape = RoundedCornerShape(12.dp)) { Text(if (showTimeError) "IR A AJUSTES" else "REINTENTAR", fontWeight = FontWeight.Bold) }
-                        }
-                    }
-                } else {
-                    Box(Modifier.fillMaxSize().background(DelisaRed)) {
-                        HardLockPermissionWrapper(
-                            onLockActive = {
-                                try { stopService(Intent(context, LocationService::class.java)) } catch (_: Exception) { }
-                                locationServiceStarted = false
-                                syncJob?.cancel(); syncJob = null
-                            },
-                            onLockCleared = { if (syncJob == null) syncJob = startForegroundSyncLoop(); iniciarSincronizacionInmediata() }
-                        ) {
-                            startLocationService(usuarioActual)
-                            if (usuarioActual != null) { 
-                                Navegador(repository = repository, onLogout = { cerrarSesion(context) }, intentAction = navAction, intentExtras = navExtras)
-                                if (navAction != null) { navAction = null; navExtras = null }
-                            } else { PantallaLoginPro { iniciarSincronizacionInmediata() } }
-                        }
-                    }
+
+                    // ✨ OVERLAY DE CIERRE DE SESIÓN (INMEDIATO Y CON HALO LUMINOSO)
+                    OverlayCerrandoSesion(visible = isLoggingOut)
                 }
             }
         }
     }
 
     private fun iniciarSincronizacionInmediata() {
+        if (isLoggingOut) return
         val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        lifecycleScope.launch(Dispatchers.IO) {
+        immediateSyncJob?.cancel()
+        immediateSyncJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
+                if (isLoggingOut || FirebaseAuth.getInstance().currentUser?.uid != uid) return@launch
                 try {
-                    val serverTimeSnap = FirebaseFirestore.getInstance().collection("users").document(uid).get().await()
-                    com.gruposanangel.delivery.utilidades.TimeManager.sincronizar(System.currentTimeMillis(), this@MainActivity)
-                } catch (e: Exception) { }
+                    val conn = java.net.URL("https://www.google.com").openConnection() as java.net.HttpURLConnection
+                    conn.requestMethod = "HEAD"
+                    conn.connectTimeout = 4000
+                    conn.readTimeout = 4000
+                    val serverDateMs = conn.date
+                    conn.disconnect()
+                    if (serverDateMs > com.gruposanangel.delivery.utilidades.TimeManager.MIN_TIMESTAMP_VALIDO) {
+                        com.gruposanangel.delivery.utilidades.TimeManager.sincronizar(serverDateMs, this@MainActivity)
+                    }
+                } catch (_: Exception) { }
+                if (isLoggingOut || FirebaseAuth.getInstance().currentUser?.uid != uid) return@launch
                 launch { FcmUtils.updateFcmToken(uid) }
                 repositoryUsuario.sincronizarVendedorLocal(this@MainActivity, uid)
+                if (isLoggingOut || FirebaseAuth.getInstance().currentUser?.uid != uid) return@launch
                 val usuario = repositoryUsuario.obtenerUsuarioLocal(uid)
                 val puesto = usuario?.puestoTrabajo?.trim() ?: ""
-                val idParaSync = if (puesto == "Vendedor de Ruta" || puesto == "Suplente de Ruta") uid else ""
-                val effectivelyAdmin = puesto != "Vendedor de Ruta" && puesto != "Suplente de Ruta"
+                val esAlmacen = SyncManager.esRolAlmacenSolo(puesto)
 
-                repository.escucharCambiosFirebase(this@MainActivity)
-                inventarioRepo.escucharCambiosFirebase(uid)
-                
-                // 🔥 DELEGACIÓN A WORKMANAGER (Blindaje Pesado)
-                syncManager.lanzarSincronizacionMaestraWorker(uid, effectivelyAdmin)
+                if (esAlmacen) {
+                    // 📦 Perfil Almacén: solo catálogo/inventario y sincronización ligera (sin clientes, ventas 90d ni gastos)
+                    inventarioRepo.escucharCatalogoFirebase()
+                    inventarioRepo.escucharCambiosFirebase(uid)
+                    syncManager.lanzarSincronizacionMaestraWorker(uid, esAdmin = false, esAlmacen = true)
+                } else {
+                    val idParaSync = if (puesto == "Vendedor de Ruta" || puesto == "Suplente de Ruta") uid else ""
+                    val effectivelyAdmin = puesto != "Vendedor de Ruta" && puesto != "Suplente de Ruta"
 
-                // Mantener escuchas de tiempo real activas
-                launch { 
-                    ventaRepository.escucharVentasFirebase(idParaSync) 
+                    repository.escucharCambiosFirebase(this@MainActivity)
+                    inventarioRepo.escucharCambiosFirebase(uid)
+                    
+                    // 🔥 DELEGACIÓN A WORKMANAGER (Blindaje Pesado)
+                    syncManager.lanzarSincronizacionMaestraWorker(uid, effectivelyAdmin)
+
+                    // Mantener escuchas de tiempo real activas
+                    launch { 
+                        ventaRepository.escucharVentasFirebase(idParaSync) 
+                    }
                 }
+            } catch (_: CancellationException) {
+                // Cancelación limpia al cerrar sesión
             } catch (e: Exception) { Log.e("SYNC", "Error: ${e.message}") }
         }
     }
@@ -310,34 +388,104 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun startForegroundSyncLoop(): Job = lifecycleScope.launch(Dispatchers.IO) {
         while (isActive) {
             val user = FirebaseAuth.getInstance().currentUser
-            if (user != null && hayInternet(this@MainActivity)) {
+            if (!isLoggingOut && user != null && hayInternet(this@MainActivity)) {
                 try {
-                    val pendientes = ventaRepository.obtenerVentasPendientes()
-                    val uid = user.uid; val almacenId = inventarioRepo.getAlmacenVendedor(uid)
-                    val nombreVendedor = repositoryUsuario.obtenerUsuarioActual()?.nombre ?: user.displayName ?: "Vendedor"
-                    if (almacenId != null) {
-                        pendientes.forEach { v ->
-                            val prods = ventaRepository.obtenerDetallesDeVenta(v.id).map { Plantilla_Producto(it.productoId, it.nombre, it.precio, it.cantidad) }
-                            val (exito, msg) = ventaRepository.sincronizarConServidor(
-                                ventaLocalId = v.id, 
-                                clienteId = v.clienteId, 
-                                clienteNombre = v.clienteNombre, 
-                                productos = prods, 
-                                metodoPago = v.metodoPago, 
-                                vendedorId = v.vendedorId, 
-                                vendedorNombre = nombreVendedor, 
-                                almacenVendedorId = v.almacenId ?: almacenId, 
-                                rutaId = v.rutaId,
-                                rutaNombre = v.rutaNombre,
-                                fotoEvidenciaUrl = null, // 🔥 Sync rápido sin foto en el loop de primer plano
-                                fueraDeRango = v.fueraDeRango, 
-                                latitudVenta = v.latitudVenta, 
-                                longitudVenta = v.longitudVenta, 
-                                fecha = v.fecha, 
-                                motivoVisita = v.motivoVisita
-                            )
-                            if (exito) { val fId = try { JSONObject(msg).optString("ventaId") } catch (_: Exception) { null }; if (!fId.isNullOrEmpty()) ventaRepository.marcarVentaConFirestoreId(v.id, fId) }
+                    val usuarioLocal = repositoryUsuario.obtenerUsuarioActual()
+                    if (SyncManager.esRolAlmacenSolo(usuarioLocal?.puestoTrabajo)) {
+                        // 📦 Almacén no genera clientes, ventas ni rastreo GPS: solo drenar ajustes de inventario pendientes si hubiera
+                        val db = AppDatabase.getDatabase(this@MainActivity)
+                        val ajustesPendientes = db.movimientoInventarioDao().obtenerMovimientosPendientes()
+                        ajustesPendientes.forEach { ajuste ->
+                            try { inventarioRepo.sincronizarMovimiento(ajuste) } catch (_: Exception) {}
                         }
+                        delay(15000)
+                        continue
+                    }
+
+                    // Sincronizar clientes pendientes PRIMERO para garantizar que existan en Firestore antes que sus ventas
+                    try { repository.sincronizarConFirebase(this@MainActivity) } catch (_: Exception) {}
+
+                    val db = AppDatabase.getDatabase(this@MainActivity)
+                    val pendientes = ventaRepository.obtenerVentasPendientes()
+                    if (pendientes.isNotEmpty()) {
+                        val uid = user.uid
+                        val nombreVendedor = usuarioLocal?.nombre ?: user.displayName ?: "Vendedor"
+                        val almacenLocalUsuario = usuarioLocal?.ultimoAlmacenNombre?.takeIf { it.isNotBlank() }
+                        var almacenRemotoFallback: String? = null
+                        var consultoAlmacenRemoto = false
+
+                        pendientes.forEach { v ->
+                            val almacenEfectivo = v.almacenId?.takeIf { it.isNotBlank() }
+                                ?: almacenLocalUsuario
+                                ?: run {
+                                    if (!consultoAlmacenRemoto) {
+                                        consultoAlmacenRemoto = true
+                                        almacenRemotoFallback = try {
+                                            inventarioRepo.getAlmacenVendedor(uid)?.takeIf { it.isNotBlank() }
+                                        } catch (_: Exception) { null }
+                                    }
+                                    almacenRemotoFallback
+                                }
+
+                            if (almacenEfectivo != null) {
+                                val prods = ventaRepository.obtenerDetallesDeVenta(v.id).map { Plantilla_Producto(it.productoId, it.nombre, it.precio, it.cantidad) }
+                                val (exito, msg) = ventaRepository.sincronizarConServidor(
+                                    ventaLocalId = v.id,
+                                    clienteId = v.clienteId,
+                                    clienteNombre = v.clienteNombre,
+                                    productos = prods,
+                                    metodoPago = v.metodoPago,
+                                    vendedorId = v.vendedorId,
+                                    vendedorNombre = nombreVendedor,
+                                    almacenVendedorId = almacenEfectivo,
+                                    rutaId = v.rutaId,
+                                    rutaNombre = v.rutaNombre,
+                                    fotoEvidenciaUrl = null,
+                                    fueraDeRango = v.fueraDeRango,
+                                    latitudVenta = v.latitudVenta,
+                                    longitudVenta = v.longitudVenta,
+                                    fecha = v.fecha,
+                                    motivoVisita = v.motivoVisita,
+                                    distanciaAlClienteMetros = v.distanciaAlClienteMetros,
+                                    precisionGpsMetros = v.precisionGpsMetros,
+                                    tiempoPermanenciaSeg = v.tiempoPermanenciaSeg,
+                                    horaLlegadaLocal = v.horaLlegadaLocal,
+                                    origenValidacion = v.origenValidacion,
+                                    alertaMockGps = v.alertaMockGps,
+                                    visitaId = v.visitaId
+                                )
+                                if (exito) {
+                                    val fId = try { JSONObject(msg).optString("ventaId") } catch (_: Exception) { null }
+                                    if (!fId.isNullOrEmpty()) {
+                                        ventaRepository.marcarVentaConFirestoreId(v.id, fId)
+                                        if (!v.fotoEvidenciaVisita.isNullOrEmpty()) {
+                                            val exitoFoto = ventaRepository.actualizarFotoEvidencia(v.id, fId, v.fotoEvidenciaVisita)
+                                            if (exitoFoto) db.VentaDao().marcarFotoSincronizada(v.id)
+                                        } else {
+                                            db.VentaDao().marcarFotoSincronizada(v.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Reintentar subida de fotos de evidencia pendientes de ventas ya sincronizadas
+                    val fotosPendientes = db.VentaDao().obtenerVentasConFotoPendiente()
+                    fotosPendientes.forEach { v ->
+                        val docId = v.firestoreId?.takeIf { it.isNotBlank() } ?: v.id
+                        val pathFoto = v.fotoEvidenciaVisita
+                        if (!pathFoto.isNullOrBlank()) {
+                            val exitoFoto = ventaRepository.actualizarFotoEvidencia(v.id, docId, pathFoto)
+                            if (exitoFoto) db.VentaDao().marcarFotoSincronizada(v.id)
+                        }
+                    }
+
+                    // Drenar ubicaciones/visitas atrasadas solo si realmente hay pendientes en Room
+                    val hayUbicacionesPendientes = db.locationDao().obtenerConteoPendientes() > 0
+                    val hayVisitasPendientes = db.visitaDao().obtenerPendientesSync().isNotEmpty()
+                    if (hayUbicacionesPendientes || hayVisitasPendientes) {
+                        com.gruposanangel.delivery.SegundoPlano.LocationSyncWorker.enqueue(this@MainActivity)
                     }
                 } catch (e: Exception) { }
             }
@@ -351,9 +499,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         
         // 🔥 Decisión de Rastreo: 
         // 1. Foreground (Tracking Activo) SOLO para quien tiene ruta.
-        // 2. Pasivo (Sin notificación) para Admins/Almacén para que funcione el velocímetro/mapa.
+        // 2. Pasivo (Sin notificación) para Admins para que funcione el mapa (Almacén no tiene mapa/velocímetro).
         val requiereForeground = hasRoute
-        val requierePassive = p.contains("CEO") || p.contains("GERENTE") || p.contains("SUPERVISOR") || p.contains("ADMIN") || p.contains("ALMACEN")
+        val requierePassive = p.contains("CEO") || p.contains("GERENTE") || p.contains("SUPERVISOR") || p.contains("ADMIN")
 
         val hasLocation = ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         
@@ -382,46 +530,237 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type == Sensor.TYPE_LIGHT) {
-            val lux = event.values[0]
-            if (lux < 10f) {
-                ThemeConfig.isSensorDark.value = true
-            } else if (lux > 20f) {
-                ThemeConfig.isSensorDark.value = false
-            }
-        }
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-
-    override fun onResume() { 
+    override fun onResume() {
         super.onResume()
-        lightSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-        }
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED && !LocationService.isRunning) locationServiceStarted = false 
+        lightThemeController.onResume()
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED && !LocationService.isRunning) locationServiceStarted = false
     }
     override fun onPause() {
         super.onPause()
-        sensorManager.unregisterListener(this)
+        lightThemeController.onPause()
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent) }
-    override fun onDestroy() { 
+    override fun onDestroy() {
         super.onDestroy()
+        lightThemeController.release()
         repository.stopEscuchaFirebase()
         inventarioRepo.stopEscuchaFirebase()
         ventaRepository.stopEscuchaFirebase() // 🚀 Detener escucha de ventas
+        immediateSyncJob?.cancel()
         syncJob?.cancel()
-        statusListener?.remove() 
+        statusListener?.remove()
     }
 
     fun cerrarSesion(context: Context) {
-        val auth = FirebaseAuth.getInstance(); val uid = auth.currentUser?.uid; val prefs = context.getSharedPreferences("fcm_prefs", Context.MODE_PRIVATE); val db = AppDatabase.getDatabase(context)
+        if (isLoggingOut) return
+        val startedAt = System.currentTimeMillis()
+        isLoggingOut = true
+
+        // 1️⃣ Detener de inmediato todos los listeners, sincronizaciones y rastreo para evitar re-inserciones en Room
+        statusListener?.remove()
+        statusListener = null
+        immediateSyncJob?.cancel()
+        immediateSyncJob = null
+        syncJob?.cancel()
+        syncJob = null
+        try { repository.stopEscuchaFirebase() } catch (_: Exception) {}
+        try { inventarioRepo.stopEscuchaFirebase() } catch (_: Exception) {}
+        try { ventaRepository.stopEscuchaFirebase() } catch (_: Exception) {}
+        try { stopService(Intent(this@MainActivity, LocationService::class.java)) } catch (_: Exception) {}
+        locationServiceStarted = false
+
+        val auth = FirebaseAuth.getInstance()
+        val uid = auth.currentUser?.uid
+        val prefs = context.getSharedPreferences("fcm_prefs", Context.MODE_PRIVATE)
+        val db = AppDatabase.getDatabase(context)
+
         lifecycleScope.launch(Dispatchers.IO) {
-            try { if (uid != null) { val token = com.google.firebase.messaging.FirebaseMessaging.getInstance().token.await(); FcmUtils.removeTokenFromArray(uid, token) } } catch (e: Exception) { }
-            try { db.clearAllTables(); prefs.edit().clear().apply() } catch (e: Exception) { }
-            withContext(Dispatchers.Main) { stopService(Intent(this@MainActivity, LocationService::class.java)); locationServiceStarted = false; repositoryUsuario.cerrarSesion(); auth.signOut() }
+            try {
+                // 2️⃣ Cancelar workers pendientes de sincronización maestra
+                try {
+                    val wm = WorkManager.getInstance(context)
+                    wm.cancelAllWorkByTag("MasterSync")
+                    if (uid != null) wm.cancelUniqueWork("MasterSync_$uid")
+                } catch (_: Exception) {}
+                SyncManager.limpiarEstadoSesion(context, uid)
+
+                // 3️⃣ Remover token FCM con timeout estricto (si no hay red o está lenta, nunca bloquea el cierre)
+                if (uid != null && hayInternet(context)) {
+                    withTimeoutOrNull(1500L) {
+                        try {
+                            val token = com.google.firebase.messaging.FirebaseMessaging.getInstance().token.await()
+                            FcmUtils.removeTokenFromArray(uid, token)
+                        } catch (e: Exception) {
+                            Log.w("LOGOUT", "No se pudo remover token FCM: ${e.message}")
+                        }
+                    }
+                }
+
+                // 4️⃣ Cerrar sesión en Firebase Auth ANTES de vaciar Room para que ningún listener reactive la sesión
+                try { repositoryUsuario.cerrarSesion() } catch (_: Exception) {}
+                try { auth.signOut() } catch (_: Exception) {}
+
+                // 5️⃣ Limpiar base de datos local y preferencias de sesión
+                try { db.clearAllTables() } catch (e: Exception) {
+                    Log.e("LOGOUT", "Error limpiando tablas locales: ${e.message}")
+                }
+                try { prefs.edit().clear().apply() } catch (_: Exception) {}
+
+                // Asegurar feedback visual legible mínimo (450ms) sin retrasar si la red ya consumió ese tiempo
+                val elapsed = System.currentTimeMillis() - startedAt
+                val minVisibleMs = 450L
+                if (elapsed < minVisibleMs) {
+                    delay(minVisibleMs - elapsed)
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    isLoggingOut = false
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayCerrandoSesion(visible: Boolean) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(240)),
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(100f)
+    ) {
+        val isDark = LocalIsDarkTheme.current
+        val infiniteTransition = rememberInfiniteTransition(label = "logoutOverlay")
+        val beamAngle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "logoutBeamAngle"
+        )
+        val textPulse by infiniteTransition.animateFloat(
+            initialValue = 0.70f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 700, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "logoutTextPulse"
+        )
+
+        val beamColors = remember {
+            listOf(
+                Color.Transparent,
+                DelisaRed.copy(alpha = 0.30f),
+                DelisaRed,
+                Color(0xFFFF5252),
+                Color(0xFFFFB74D),
+                Color.White.copy(alpha = 0.92f),
+                Color(0xFFFF5252),
+                DelisaRed,
+                DelisaRed.copy(alpha = 0.25f),
+                Color.Transparent,
+                Color.Transparent,
+                Color.Transparent
+            )
+        }
+
+        val cardBg = if (isDark) Color(0xFF14161B) else Color(0xFFFDFDFE)
+        val titleColor = if (isDark) Color.White else Color(0xFF1A1C1E)
+        val subtitleColor = if (isDark) Color.White.copy(alpha = 0.65f) else Color(0xFF5F6368)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.66f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            AnimatedVisibility(
+                visible = visible,
+                enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.90f, animationSpec = tween(220)),
+                exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 32.dp)
+                        .widthIn(min = 250.dp, max = 310.dp)
+                        .shadow(
+                            elevation = 24.dp,
+                            shape = RoundedCornerShape(26.dp),
+                            ambientColor = DelisaRed.copy(alpha = 0.55f),
+                            spotColor = DelisaRed.copy(alpha = 0.55f)
+                        )
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(DelisaRed.copy(alpha = 0.28f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .graphicsLayer {
+                                rotationZ = beamAngle
+                                scaleX = 2.6f
+                                scaleY = 2.6f
+                            }
+                            .background(Brush.sweepGradient(beamColors))
+                    )
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(2.5.dp),
+                        shape = RoundedCornerShape(24.dp),
+                        color = cardBg
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 26.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(DelisaRed.copy(alpha = if (isDark) 0.18f else 0.11f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Logout,
+                                    contentDescription = null,
+                                    tint = DelisaRed,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+
+                            Text(
+                                text = "Cerrando sesión...",
+                                color = titleColor.copy(alpha = textPulse),
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Black,
+                                textAlign = TextAlign.Center
+                            )
+
+                            Text(
+                                text = "Desconectando y limpiando datos locales",
+                                color = subtitleColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

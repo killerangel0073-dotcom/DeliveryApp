@@ -39,7 +39,43 @@ class WatchdogReceiver : BroadcastReceiver() {
             val usuario = db.usuarioDao().obtenerUsuarioActual()
             
             val puesto = usuario?.puestoTrabajo?.trim() ?: ""
-            if (puesto == "Vendedor de Ruta" || puesto == "Suplente de Ruta") {
+            val requiereRastreo = puesto == "Vendedor de Ruta" || puesto == "Suplente de Ruta" || usuario?.ultimaRutaId != null
+            if (requiereRastreo) {
+                // 🔥 Auto-cierre de jornada si ocurrió cambio de día en segundo plano
+                usuario?.uid?.let { uid ->
+                    val prefs = context.getSharedPreferences("jornada_vendedor_$uid", Context.MODE_PRIVATE)
+                    val enRuta = prefs.getBoolean("enRuta", false)
+                    val horaInicio = if (prefs.contains("horaInicioRuta")) {
+                        prefs.getLong("horaInicioRuta", 0L).takeIf { it > 1704067200000L }
+                    } else null
+                    val now = System.currentTimeMillis()
+                    if (enRuta && horaInicio != null) {
+                        val calInicio = java.util.Calendar.getInstance().apply { timeInMillis = horaInicio }
+                        val calNow = java.util.Calendar.getInstance().apply { timeInMillis = now }
+                        val esMismoDia = calInicio.get(java.util.Calendar.YEAR) == calNow.get(java.util.Calendar.YEAR) &&
+                                        calInicio.get(java.util.Calendar.DAY_OF_YEAR) == calNow.get(java.util.Calendar.DAY_OF_YEAR)
+                        if (!esMismoDia) {
+                            Log.i("Watchdog", "🌙 Cambio de día detectado en Watchdog. Auto-cerrando jornada de $uid")
+                            prefs.edit().putBoolean("enRuta", false).remove("horaInicioRuta").apply()
+                            try {
+                                val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                                val data = mapOf(
+                                    "activo" to false,
+                                    "horaFin" to com.google.firebase.Timestamp(java.util.Date(now)),
+                                    "vendedorId" to uid,
+                                    "ultimaActualizacion" to com.google.firebase.Timestamp(java.util.Date(now)),
+                                    "cierreAutomatico" to true,
+                                    "motivoCierre" to "CAMBIO_DE_DIA_WATCHDOG"
+                                )
+                                firestore.collection("jornadas").document(uid)
+                                    .set(data, com.google.firebase.firestore.SetOptions.merge())
+                            } catch (e: Exception) {
+                                Log.e("Watchdog", "Error cerrando jornada en Firestore", e)
+                            }
+                        }
+                    }
+                }
+
                 val serviceIntent = Intent(context, LocationService::class.java).apply {
                     action = LocationService.ACTION_START
                 }

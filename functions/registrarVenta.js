@@ -23,6 +23,13 @@ const registrarVenta = functions.https.onRequest(async (req, res) => {
         fueraDeRango,
         latitudVenta,
         longitudVenta,
+        distanciaAlClienteMetros,
+        precisionGpsMetros,
+        tiempoPermanenciaSeg,
+        horaLlegadaLocal,
+        origenValidacion,
+        alertaMockGps,
+        visitaId,
         fecha, // 🔥 Recibimos la fecha original del dispositivo
         motivoVisita // 🔥 Nuevo: Motivo de visita sin venta
       } = req.body;
@@ -123,6 +130,13 @@ const registrarVenta = functions.https.onRequest(async (req, res) => {
         fueraDeRango: fueraDeRango || false,
         latitudVenta: latitudVenta || 0,
         longitudVenta: longitudVenta || 0,
+        distanciaAlClienteMetros: typeof distanciaAlClienteMetros === 'number' ? distanciaAlClienteMetros : -1,
+        precisionGpsMetros: typeof precisionGpsMetros === 'number' ? precisionGpsMetros : -1,
+        tiempoPermanenciaSeg: typeof tiempoPermanenciaSeg === 'number' ? tiempoPermanenciaSeg : 0,
+        horaLlegadaLocal: typeof horaLlegadaLocal === 'number' ? horaLlegadaLocal : 0,
+        origenValidacion: origenValidacion || 'NO_VERIFICADO',
+        alertaMockGps: Boolean(alertaMockGps),
+        visitaId: visitaId || null,
         alertaPrecio: alertaPrecioGlobal, // 🔥 Flag de Auditoría
         precioMaestro: alertaPrecioGlobal ? precioMaestroAudit : null, // 🔥 Referencia de precios maestros
         alertaStock: alertaStockGlobal, // 🔥 Flag de Auditoría Inventario

@@ -86,13 +86,27 @@ class RepositoryUsuario(
                 jefeDirectoNombre = jefeSnap.getString("nombre") ?: jefeDirectoId
             }
 
-            // Ruta y Almacen asignado (Base)
-            val rutaRef = userData["rutaAsignada"] as? DocumentReference
+            // Ruta y Almacen asignado (Base) — soporta tanto DocumentReference como String
+            val rutaRef: DocumentReference? = when (val rawRuta = userData["rutaAsignada"]) {
+                is DocumentReference -> rawRuta
+                is String -> rawRuta.trim().takeIf { it.isNotEmpty() }?.let {
+                    FirebaseFirestore.getInstance().collection("rutas").document(it)
+                }
+                else -> null
+            }
             var ultimaRutaId: String? = null
             var ultimaRutaNombre: String? = null
             var rutaEspejoId: String? = null
             var ultimoAlmacenId: String? = null
             var ultimoAlmacenNombre: String? = null
+
+            fun extraerRutaClientesId(snap: com.google.firebase.firestore.DocumentSnapshot): String? {
+                return when (val raw = snap.get("rutaClientesId") ?: snap.get("rutaEspejoId")) {
+                    is String -> raw.trim().takeIf { it.isNotEmpty() }
+                    is DocumentReference -> raw.id.trim().takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+            }
 
             if (rutaRef != null) {
                 val rutaSnap = rutaRef.get().await()
@@ -101,13 +115,28 @@ class RepositoryUsuario(
                 ultimaRutaNombre = rutaSnap.getString("nombre") ?: rutaSnap.id
                 
                 // 🔥 IDENTIDAD COMERCIAL (ESPEJO): De dónde toma los clientes (ej: R1)
-                rutaEspejoId = rutaSnap.getString("rutaClientesId")
+                rutaEspejoId = extraerRutaClientesId(rutaSnap)
 
-                val almacenRef = rutaSnap.get("almacenAsignado") as? DocumentReference
-                if (almacenRef != null) {
-                    val almacenSnap = almacenRef.get().await()
-                    ultimoAlmacenId = almacenSnap.id
-                    ultimoAlmacenNombre = almacenSnap.getString("nombre") ?: almacenRef.id
+                val almacenRaw = rutaSnap.get("almacenAsignado")
+                when (almacenRaw) {
+                    is DocumentReference -> {
+                        val almacenSnap = almacenRaw.get().await()
+                        ultimoAlmacenId = almacenSnap.id
+                        ultimoAlmacenNombre = almacenSnap.getString("nombre") ?: almacenRaw.id
+                    }
+                    is String -> {
+                        if (almacenRaw.isNotBlank()) {
+                            ultimoAlmacenId = almacenRaw
+                            ultimoAlmacenNombre = rutaSnap.getString("almacenNombre") ?: almacenRaw
+                        }
+                    }
+                    else -> {
+                        val almNombre = rutaSnap.getString("almacenNombre")
+                        if (!almNombre.isNullOrBlank()) {
+                            ultimoAlmacenId = almNombre
+                            ultimoAlmacenNombre = almNombre
+                        }
+                    }
                 }
             }
 
@@ -122,12 +151,20 @@ class RepositoryUsuario(
                 Log.d("RepositoryUsuario", "🚨 Cobertura de emergencia detectada y válida para $uid")
                 
                 // 1. Sobrescribir Ruta (Para ver los clientes de la ruta que se cubre)
-                val rutaCoberturaRef = cobertura!!["rutaId"] as? DocumentReference
+                val rutaCoberturaRaw = cobertura!!["rutaId"]
+                val rutaCoberturaRef = when (rutaCoberturaRaw) {
+                    is DocumentReference -> rutaCoberturaRaw
+                    is String -> rutaCoberturaRaw.trim().takeIf { it.isNotEmpty() }?.let {
+                        FirebaseFirestore.getInstance().collection("rutas").document(it)
+                    }
+                    else -> null
+                }
                 if (rutaCoberturaRef != null) {
                     val rutaSnap = rutaCoberturaRef.get().await()
                     ultimaRutaId = rutaSnap.id
-                    // 🔥 Soporte espejo también en cobertura
-                    ultimaRutaNombre = rutaSnap.getString("rutaClientesId") ?: rutaSnap.getString("nombre") ?: rutaSnap.id
+                    ultimaRutaNombre = rutaSnap.getString("nombre") ?: rutaSnap.id
+                    // 🔥 Reemplazamos también rutaEspejoId para no mezclar el espejo de la ruta anterior
+                    rutaEspejoId = extraerRutaClientesId(rutaSnap)
                 }
 
                 // 2. Determinar Almacenes Permitidos

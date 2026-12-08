@@ -63,6 +63,7 @@ data class DiaGane(
     val trabajado: Boolean
 )
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class RendimientoViewModel(
     private val ventaRepository: VentaRepository,
     private val usuarioRepository: RepositoryUsuario,
@@ -74,11 +75,12 @@ class RendimientoViewModel(
 
     private val _fechaFiltro = MutableStateFlow<Long?>(null)
     private val _configPagos = MutableStateFlow(Pair(300.0, 3.0))
+    private var configPagosListener: com.google.firebase.firestore.ListenerRegistration? = null
 
     init {
         // Escuchar configuración global de pagos
         val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-        db.collection("config").document("pagos")
+        configPagosListener = db.collection("config").document("pagos")
             .addSnapshotListener { snapshot, _ ->
                 if (snapshot != null && snapshot.exists()) {
                     val sueldo = snapshot.getDouble("sueldo_base") ?: 300.0
@@ -98,14 +100,24 @@ class RendimientoViewModel(
                 comisionConfig = comisionPct
             ) }
 
-            // Cargar datos del perfil si no están
-            viewModelScope.launch {
-                val user = usuarioRepository.obtenerUsuarioLocal(userId)
-                _uiState.update { it.copy(nombreVendedor = user?.nombre ?: "Vendedor") }
-                ventaRepository.sincronizarVentasPeriodo(userId, fechaLunes, finMs)
+            // Resolver UID efectivo desde Room si viene vacío por sesión offline
+            val targetUid = if (userId.isNotEmpty()) userId else {
+                usuarioRepository.obtenerUsuarioActual()?.uid ?: ""
             }
 
-            ventaRepository.obtenerVentasPorPeriodoFlow(userId, fechaLunes, finMs)
+            // Cargar datos del perfil de forma 100% local
+            val user = if (targetUid.isNotEmpty()) usuarioRepository.obtenerUsuarioLocal(targetUid) else null
+            _uiState.update { it.copy(nombreVendedor = user?.nombre ?: "Vendedor") }
+
+            // Sincronizar en segundo plano si hay red sin bloquear la UI
+            viewModelScope.launch {
+                if (targetUid.isNotEmpty()) {
+                    ventaRepository.sincronizarVentasPeriodo(targetUid, fechaLunes, finMs)
+                }
+            }
+
+            // Flujo 100% local desde la base de datos Room
+            ventaRepository.obtenerVentasPorPeriodoFlow(targetUid, fechaLunes, finMs)
                 .map { ventas -> procesarRendimiento(fechaLunes, ventas, sueldoBase, comisionPct) }
         }.flatMapLatest { it }
         .onEach { nuevoEstado ->
@@ -113,7 +125,7 @@ class RendimientoViewModel(
         }.launchIn(viewModelScope)
 
         // Inicializar con la semana actual
-        cambiarSemana(System.currentTimeMillis())
+        cambiarSemana(System.currentTimeMillis(), esDesdePicker = false)
     }
 
     private fun procesarRendimiento(
@@ -125,7 +137,7 @@ class RendimientoViewModel(
         val nombresDias = listOf("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
         val diasGane = mutableListOf<DiaGane>()
         
-        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { 
+        val cal = Calendar.getInstance().apply { 
             timeInMillis = fechaLunes
         }
 
@@ -134,7 +146,8 @@ class RendimientoViewModel(
 
         for (i in 0..6) {
             val inicioDia = cal.timeInMillis
-            val finDia = inicioDia + (24L * 60 * 60 * 1000) - 1
+            cal.add(Calendar.DAY_OF_MONTH, 1)
+            val finDia = cal.timeInMillis - 1
             
             val ventasDia = ventas.filter { it.fecha in inicioDia..finDia && it.estado != "CANCELADA" }
             val ventaMonto = ventasDia.sumOf { it.total }
@@ -151,7 +164,6 @@ class RendimientoViewModel(
             ))
             
             totalVenta += ventaMonto
-            cal.add(Calendar.DAY_OF_MONTH, 1)
         }
 
         val sueldoBaseTotal = diasConActividad * sueldoBaseDia
@@ -170,17 +182,33 @@ class RendimientoViewModel(
         )
     }
 
-    fun cambiarSemana(nuevaFecha: Long) {
+    fun cambiarSemana(nuevaFecha: Long, esDesdePicker: Boolean = false) {
         viewModelScope.launch {
-            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { 
-                timeInMillis = nuevaFecha 
+            val calLocal = if (esDesdePicker) {
+                val calUtc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = nuevaFecha }
+                Calendar.getInstance().apply {
+                    set(calUtc.get(Calendar.YEAR), calUtc.get(Calendar.MONTH), calUtc.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+            } else {
+                Calendar.getInstance().apply {
+                    timeInMillis = nuevaFecha
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
             }
-            while (cal.get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) {
-                cal.add(Calendar.DAY_OF_MONTH, -1)
+            while (calLocal.get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) {
+                calLocal.add(Calendar.DAY_OF_MONTH, -1)
             }
-            cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 0); cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
-            _fechaFiltro.value = cal.timeInMillis
+            _fechaFiltro.value = calLocal.timeInMillis
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        configPagosListener?.remove()
     }
 }
 
@@ -205,9 +233,9 @@ fun Pantalla_Mi_Rendimiento(
     
     var showDatePicker by remember { mutableStateOf(false) }
     
-    val dfRange = remember { SimpleDateFormat("dd MMM", Locale.forLanguageTag("es-MX")).apply { timeZone = TimeZone.getTimeZone("UTC") } }
+    val dfRange = remember { SimpleDateFormat("dd MMM", Locale.forLanguageTag("es-MX")) }
     val rangoFechas = remember(uiState.fechaInicioSemana) {
-        val calEnd = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { 
+        val calEnd = Calendar.getInstance().apply { 
             timeInMillis = uiState.fechaInicioSemana
             add(Calendar.DAY_OF_YEAR, 6)
         }
@@ -217,94 +245,17 @@ fun Pantalla_Mi_Rendimiento(
     val isDark = ThemeConfig.isActuallyDark
 
     DeliveryTheme(darkTheme = isDark) {
-        if (showDatePicker) {
-            val dateRangePickerState = rememberDateRangePickerState(
-                initialSelectedStartDateMillis = uiState.fechaInicioSemana,
-                initialSelectedEndDateMillis = uiState.fechaInicioSemana + (6L * 24 * 60 * 60 * 1000)
-            )
-
-            LaunchedEffect(dateRangePickerState.selectedStartDateMillis, dateRangePickerState.selectedEndDateMillis) {
-                val selection = dateRangePickerState.selectedEndDateMillis ?: dateRangePickerState.selectedStartDateMillis
-                selection?.let { millis ->
-                    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = millis }
-                    while (cal.get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) { cal.add(Calendar.DAY_OF_MONTH, -1) }
-                    val lunesMs = cal.timeInMillis
-                    cal.add(Calendar.DAY_OF_MONTH, 6)
-                    val domingoMs = cal.timeInMillis
-                    if (dateRangePickerState.selectedStartDateMillis != lunesMs || dateRangePickerState.selectedEndDateMillis != domingoMs) {
-                        dateRangePickerState.setSelection(lunesMs, domingoMs)
-                    }
-                }
+        com.gruposanangel.delivery.ui.components.DelisaDateRangePickerSheet(
+            show = showDatePicker,
+            onDismissRequest = { showDatePicker = false },
+            initialStartDateMillis = uiState.fechaInicioSemana,
+            initialEndDateMillis = uiState.fechaInicioSemana + (6L * 24 * 60 * 60 * 1000),
+            titulo = "SELECCIONA LA SEMANA",
+            soloSemanaCompleta = true,
+            onDateRangeSelected = { startMs, _ ->
+                viewModel.cambiarSemana(startMs, esDesdePicker = true)
             }
-
-            AlertDialog(
-                onDismissRequest = { showDatePicker = false },
-                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-                modifier = Modifier.fillMaxWidth(0.95f),
-                confirmButton = {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = { showDatePicker = false }) {
-                            Text("CANCELAR", color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Button(
-                            onClick = {
-                                dateRangePickerState.selectedStartDateMillis?.let { viewModel.cambiarSemana(it) }
-                                showDatePicker = false
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = DelisaRed),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("ACEPTAR", fontWeight = FontWeight.Black, color = Color.White)
-                        }
-                    }
-                },
-                containerColor = MaterialTheme.colorScheme.surface,
-                text = {
-                    Box(modifier = Modifier.fillMaxWidth().height(450.dp)) {
-                        DateRangePicker(
-                            state = dateRangePickerState,
-                            title = { Text("Selecciona la semana", modifier = Modifier.padding(16.dp), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) },
-                            showModeToggle = false,
-                            headline = {
-                                val start = dateRangePickerState.selectedStartDateMillis
-                                val end = dateRangePickerState.selectedEndDateMillis
-                                if (start != null && end != null) {
-                                    Text(
-                                        text = "${dfRange.format(Date(start))} - ${dfRange.format(Date(end))}".uppercase(),
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        fontWeight = FontWeight.Black,
-                                        color = DelisaRed
-                                    )
-                                }
-                            },
-                            colors = DatePickerDefaults.colors(
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                titleContentColor = MaterialTheme.colorScheme.onSurface,
-                                headlineContentColor = DelisaRed,
-                                selectedDayContainerColor = DelisaRed,
-                                selectedDayContentColor = Color.White,
-                                todayContentColor = DelisaRed,
-                                todayDateBorderColor = DelisaRed,
-                                dayInSelectionRangeContainerColor = DelisaRed.copy(alpha = 0.15f),
-                                dayInSelectionRangeContentColor = DelisaRed,
-                                navigationContentColor = MaterialTheme.colorScheme.onSurface,
-                                weekdayContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                subheadContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                yearContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                currentYearContentColor = DelisaRed,
-                                selectedYearContainerColor = DelisaRed,
-                                selectedYearContentColor = Color.White
-                            )
-                        )
-                    }
-                }
-            )
-        }
+        )
 
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,

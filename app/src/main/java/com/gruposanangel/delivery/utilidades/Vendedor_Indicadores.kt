@@ -135,14 +135,12 @@ fun VendorBatteryIndicator(
     modifier: Modifier = Modifier,
     isCharging: Boolean = false
 ) {
-    // 🎨 Color dinámico: Azul intenso si carga, o semáforo según nivel
+    // 🎨 Color dinámico armonizado: Azul al cargar, verde esmeralda suave, ámbar templado y rojo alerta
     val color = when {
-        isCharging -> Color(0xFF007AFF) // Azul Apple/Tesla moderno
-        batteryLevel < 15 -> Color(0xFFE53935)
-        batteryLevel < 40 -> Color(0xFFFB8C00)
-        batteryLevel < 65 -> Color(0xFFFDD835)
-        batteryLevel < 85 -> Color(0xFF7CB342)
-        else -> Color(0xFF43A047)
+        isCharging -> Color(0xFF2979FF)
+        batteryLevel < 20 -> Color(0xFFE53935)
+        batteryLevel < 50 -> Color(0xFFF59E0B)
+        else -> Color(0xFF2E9456)
     }
 
     // 🔄 Animación de "Pulso" para el modo carga

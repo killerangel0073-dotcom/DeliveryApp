@@ -9,6 +9,7 @@ import com.gruposanangel.delivery.data.VentaDetalleEntity
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 import com.gruposanangel.delivery.model.Plantilla_Producto
 import kotlinx.coroutines.tasks.await
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,10 +29,59 @@ class VentaRepository(
 
     private var salesListener: ListenerRegistration? = null
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    
-    // 🔥 Cache de rutas sincronizadas recientemente para evitar doble descarga (1 hora de validez)
-    private val rutasRecientes = mutableMapOf<String, Long>()
-    private val cacheTimeLimit = 60 * 60 * 1000L // 1 hora
+
+    companion object {
+        // 🔥 Cache compartido entre pantallas/instancias con clave compuesta "rutaId|almacenId" (1 hora de validez)
+        private val rutasRecientes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val ultimasDescargasDia = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val descargasDiaMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+        private const val CACHE_TIME_LIMIT_MS = 60 * 60 * 1000L // 1 hora
+        private const val COOLDOWN_VENTAS_DIA_MS = 2L * 60 * 1000L // 2 minutos
+        private const val OVERLAP_INCREMENTAL_MS = 3L * 24 * 60 * 60 * 1000L // Traslape de 3 días
+
+        fun claveRutaAlmacen(rutaId: String, almacenId: String): String {
+            return "${rutaId.trim()}|${almacenId.trim()}"
+        }
+
+        fun marcarRutaSincronizada(
+            rutaId: String,
+            almacenId: String,
+            timestampMs: Long = System.currentTimeMillis()
+        ) {
+            val r = rutaId.trim()
+            val a = almacenId.trim()
+            if (r.isEmpty() && a.isEmpty()) return
+            rutasRecientes[claveRutaAlmacen(r, a)] = timestampMs
+        }
+
+        fun rutaSincronizadaRecientemente(
+            rutaId: String,
+            almacenId: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            val last = rutasRecientes[claveRutaAlmacen(rutaId, almacenId)] ?: return false
+            return (nowMs - last) < CACHE_TIME_LIMIT_MS
+        }
+
+        fun rutaPadreSincronizadaRecientemente(
+            rutaIdPadre: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            val limpio = rutaIdPadre.trim()
+            if (limpio.isEmpty()) return false
+            val directo = rutasRecientes[limpio]
+            if (directo != null && (nowMs - directo) < CACHE_TIME_LIMIT_MS) return true
+            val prefijo = "$limpio|"
+            return rutasRecientes.entries.any { (k, ts) ->
+                k.startsWith(prefijo) && (nowMs - ts) < CACHE_TIME_LIMIT_MS
+            }
+        }
+
+        fun limpiarCacheRutasRecientes() {
+            rutasRecientes.clear()
+            ultimasDescargasDia.clear()
+        }
+    }
 
     fun escucharVentasFirebase(vendedorId: String) {
         salesListener?.remove()
@@ -57,8 +107,11 @@ class VentaRepository(
             }
             if (snapshot != null) {
                 repositoryScope.launch {
-                    snapshot.documents.forEach { doc ->
-                        procesarDocumentoVenta(doc, FirebaseFirestore.getInstance(), vendedorId)
+                    for (change in snapshot.documentChanges) {
+                        if (change.type == com.google.firebase.firestore.DocumentChange.Type.ADDED ||
+                            change.type == com.google.firebase.firestore.DocumentChange.Type.MODIFIED) {
+                            procesarDocumentoVenta(change.document, FirebaseFirestore.getInstance(), vendedorId)
+                        }
                     }
                 }
             }
@@ -130,8 +183,31 @@ class VentaRepository(
             // 🛡️ OPTIMIZACIÓN: Usamos los datos que ya tenemos en Room para velocidad instantánea
             val fotoFinal = ventaLocal.clienteImagenUrl ?: ""
             val vendedorNombre = ventaLocal.vendedorNombre ?: "Vendedor"
+            var evidenciaFinal = ventaLocal.fotoEvidenciaVisita
 
-            // 🔥 SEGUNDO PLANO: Si la foto está vacía, intentamos recuperarla de la nube sin bloquear la pantalla
+            // 🔥 Recuperar foto de evidencia desde Firestore si falta en local o si apunta a archivo local inexistente (ej. vista desde Admin)
+            val necesitaEvidenciaNube = evidenciaFinal.isNullOrBlank() ||
+                (evidenciaFinal.startsWith("/") && !java.io.File(evidenciaFinal).exists())
+            if (necesitaEvidenciaNube && ventaLocal.sincronizado) {
+                try {
+                    val docId = ventaLocal.firestoreId?.takeIf { it.isNotBlank() } ?: ventaLocal.id
+                    val remoteDoc = withTimeoutOrNull(3000L) {
+                        FirebaseFirestore.getInstance().collection("ventas").document(docId).get().await()
+                    }
+                    val remoteEvidencia = remoteDoc?.getString("fotoEvidenciaVisita")?.takeIf { it.isNotBlank() }
+                    if (remoteEvidencia != null) {
+                        evidenciaFinal = remoteEvidencia
+                        ventaDao.actualizarVenta(
+                            ventaLocal.copy(
+                                fotoEvidenciaVisita = remoteEvidencia,
+                                fotoSincronizada = true
+                            )
+                        )
+                    }
+                } catch (_: Exception) { }
+            }
+
+            // 🔥 SEGUNDO PLANO: Si la foto del cliente está vacía, intentamos recuperarla de la nube sin bloquear la pantalla
             if (fotoFinal.isEmpty()) {
                 GlobalScope.launch(Dispatchers.IO) {
                     try {
@@ -156,11 +232,17 @@ class VentaRepository(
                 productos = productos,
                 vendedorNombre = vendedorNombre,
                 fueraDeRango = ventaLocal.fueraDeRango,
-                fotoEvidenciaUrl = ventaLocal.fotoEvidenciaVisita,
+                fotoEvidenciaUrl = evidenciaFinal,
                 estado = ventaLocal.estado,
                 motivoCancelacion = ventaLocal.motivoCancelacion,
                 motivoVisita = ventaLocal.motivoVisita,
-                origenDatos = "LOCAL"
+                origenDatos = "LOCAL",
+                distanciaAlClienteMetros = ventaLocal.distanciaAlClienteMetros,
+                precisionGpsMetros = ventaLocal.precisionGpsMetros,
+                tiempoPermanenciaSeg = ventaLocal.tiempoPermanenciaSeg,
+                horaLlegadaLocal = ventaLocal.horaLlegadaLocal,
+                origenValidacion = ventaLocal.origenValidacion,
+                alertaMockGps = ventaLocal.alertaMockGps
             )
         }
 
@@ -267,7 +349,13 @@ class VentaRepository(
                 estado = doc.getString("estado") ?: "pagada",
                 motivoCancelacion = doc.getString("motivoCancelacion"),
                 motivoVisita = doc.getString("motivoVisita"),
-                origenDatos = "NUBE" // 🔥 Marcado como nube
+                origenDatos = "NUBE", // 🔥 Marcado como nube
+                distanciaAlClienteMetros = (doc.get("distanciaAlClienteMetros") as? Number)?.toFloat() ?: -1f,
+                precisionGpsMetros = (doc.get("precisionGpsMetros") as? Number)?.toFloat() ?: -1f,
+                tiempoPermanenciaSeg = (doc.get("tiempoPermanenciaSeg") as? Number)?.toLong() ?: 0L,
+                horaLlegadaLocal = (doc.get("horaLlegadaLocal") as? Number)?.toLong() ?: 0L,
+                origenValidacion = doc.getString("origenValidacion") ?: "NO_VERIFICADO",
+                alertaMockGps = doc.getBoolean("alertaMockGps") ?: false
             )
         } catch (e: Exception) {
             Log.e("VentaRepo", "Error crítico buscando ticket en Firestore", e)
@@ -276,60 +364,100 @@ class VentaRepository(
     }
 
     /**
-     * Sincroniza todas las ventas de una RUTA de los últimos 90 días.
-     * Atribución por rutaId (nuevo) y almacenId (legacy).
+     * Sincroniza ventas de una RUTA/ALMACÉN (últimos 90 días en primera carga o traslape de 3 días si la base ya está cubierta).
+     * Atribución por rutaId (nuevo) y almacenId (actual/legacy), con caché compartido por clave compuesta "rutaId|almacenId".
      */
-    suspend fun sincronizarRuta90Dias(rutaId: String, almacenId: String) = withContext(Dispatchers.IO) {
-        if (rutaId.isEmpty()) return@withContext
-        
-        // Verificamos si ya sincronizamos esta ruta recientemente
-        val lastSync = rutasRecientes[rutaId] ?: 0L
-        if (System.currentTimeMillis() - lastSync < cacheTimeLimit) {
-            Log.d("VentaRepo", "⚡ Omitiendo sincronización de ruta $rutaId (Recientemente actualizada)")
+    suspend fun sincronizarRuta90Dias(
+        rutaId: String,
+        almacenId: String,
+        forzar: Boolean = false,
+        base90DiasCubierta: Boolean = false,
+        ultimaSyncMs: Long = 0L
+    ) = withContext(Dispatchers.IO) {
+        val rutaLimpia = rutaId.trim()
+        val almacenLimpio = almacenId.trim()
+        if (rutaLimpia.isEmpty() && almacenLimpio.isEmpty()) return@withContext
+
+        val ahoraMs = System.currentTimeMillis()
+        val cacheKey = claveRutaAlmacen(rutaLimpia, almacenLimpio)
+
+        // Verificamos si ya sincronizamos esta combinación ruta|almacén recientemente
+        if (!forzar && rutaSincronizadaRecientemente(rutaLimpia, almacenLimpio, ahoraMs)) {
+            Log.d("VentaRepo", "⚡ Omitiendo sincronización de $cacheKey (Recientemente actualizada)")
             return@withContext
         }
 
         val firestore = FirebaseFirestore.getInstance()
         val noventaDiasAtras = Calendar.getInstance().apply {
             add(Calendar.DAY_OF_YEAR, -90)
-            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0)
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
         }.time
 
-        try {
-            Log.d("VentaRepo", "📡 Sincronizando RUTA: $rutaId (Almacén: $almacenId)")
-            
-            // 🛡️ Consulta Maestra: Buscamos ventas que pertenezcan a la ruta
-            // o que tengan el almacén que la ruta usa (soporte para historial viejo)
-            val queryRuta = firestore.collection("ventas")
-                .whereEqualTo("rutaId", rutaId)
-                .whereGreaterThanOrEqualTo("fecha", com.google.firebase.Timestamp(noventaDiasAtras))
-                .get().await()
+        val usarIncremental = !forzar &&
+            base90DiasCubierta &&
+            ultimaSyncMs > 0L &&
+            ventaDao.obtenerVentasPorUnidadPeriodo(
+                almacenId = almacenLimpio,
+                rutaId = rutaLimpia,
+                rutaIdReal = rutaLimpia,
+                inicio = noventaDiasAtras.time,
+                fin = ahoraMs + 86_400_000L
+            ).isNotEmpty()
 
-            val queryAlmacen = if (almacenId.isNotEmpty()) {
+        val fechaInicio = if (usarIncremental) {
+            Date(maxOf(noventaDiasAtras.time, ultimaSyncMs - OVERLAP_INCREMENTAL_MS))
+        } else {
+            noventaDiasAtras
+        }
+
+        try {
+            Log.d(
+                "VentaRepo",
+                "📡 Sincronizando $cacheKey (${if (usarIncremental) "INC 3d desde $fechaInicio" else "FULL 90d"})"
+            )
+
+            // 🛡️ Consulta Maestra: Buscamos ventas que pertenezcan a la ruta
+            // y al almacén que la ruta usa (soporte para historial actual y legacy)
+            val queryRuta = if (rutaLimpia.isNotEmpty()) {
                 firestore.collection("ventas")
-                    .whereEqualTo("almacenId", almacenId)
-                    .whereGreaterThanOrEqualTo("fecha", com.google.firebase.Timestamp(noventaDiasAtras))
+                    .whereEqualTo("rutaId", rutaLimpia)
+                    .whereGreaterThanOrEqualTo("fecha", com.google.firebase.Timestamp(fechaInicio))
                     .get().await()
             } else null
 
-            val docsVentas = mutableSetOf<com.google.firebase.firestore.DocumentSnapshot>()
-            docsVentas.addAll(queryRuta.documents)
-            queryAlmacen?.documents?.let { docsVentas.addAll(it) }
+            val queryAlmacen = if (almacenLimpio.isNotEmpty()) {
+                firestore.collection("ventas")
+                    .whereEqualTo("almacenId", almacenLimpio)
+                    .whereGreaterThanOrEqualTo("fecha", com.google.firebase.Timestamp(fechaInicio))
+                    .get().await()
+            } else null
 
-            Log.i("VentaRepo", "✅ Se encontraron ${docsVentas.size} ventas totales para la $rutaId")
-            
-            docsVentas.forEach { doc ->
+            val docsVentas = LinkedHashMap<String, com.google.firebase.firestore.DocumentSnapshot>()
+            queryRuta?.documents?.forEach { docsVentas[it.id] = it }
+            queryAlmacen?.documents?.forEach { docsVentas[it.id] = it }
+
+            Log.i("VentaRepo", "✅ Se encontraron ${docsVentas.size} ventas únicas para $cacheKey")
+
+            docsVentas.values.forEach { doc ->
                 procesarDocumentoVenta(doc, firestore, doc.getString("vendedorId") ?: "")
             }
-            
-            // Marcamos como sincronizada
-            rutasRecientes[rutaId] = System.currentTimeMillis()
+
+            // Marcamos como sincronizada solo si las lecturas vinieron del servidor (no caché offline)
+            val desdeServidor = (queryRuta == null || !queryRuta.metadata.isFromCache) &&
+                (queryAlmacen == null || !queryAlmacen.metadata.isFromCache)
+            if (desdeServidor) {
+                rutasRecientes[cacheKey] = System.currentTimeMillis()
+            }
         } catch (e: Exception) {
-            Log.e("VentaRepo", "❌ Error sincronizando ruta: ${e.message}")
+            Log.e("VentaRepo", "❌ Error sincronizando ruta $cacheKey: ${e.message}")
         }
     }
 
-    suspend fun descargarVentasDia(vendedorId: String, almacenId: String = ""): List<VentaEntity> =
+    suspend fun descargarVentasDia(
+        vendedorId: String,
+        almacenId: String = "",
+        forzar: Boolean = false
+    ): List<VentaEntity> =
         withContext(Dispatchers.IO) {
             val firestore = FirebaseFirestore.getInstance()
             
@@ -343,57 +471,82 @@ class VentaRepository(
             calendarFin.set(Calendar.HOUR_OF_DAY, 23); calendarFin.set(Calendar.MINUTE, 59); calendarFin.set(Calendar.SECOND, 59); calendarFin.set(Calendar.MILLISECOND, 999)
             val fin = calendarFin.time
 
-            Log.d("VentaRepo", "📡 VentaRepo: Sincronizando por Unidad. Almacén: $almacenId, Vendedor: $vendedorId")
+            val claveDia = "${vendedorId.trim()}|${almacenId.trim()}"
+            val mutex = descargasDiaMutexes[claveDia] ?: run {
+                val nuevo = kotlinx.coroutines.sync.Mutex()
+                descargasDiaMutexes.putIfAbsent(claveDia, nuevo) ?: nuevo
+            }
 
-            try {
-                // 1. Prioridad: Sincronizar por Almacén (Unidad de Negocio/Ruta)
-                if (almacenId.isNotEmpty()) {
-                    val snapAlmacen = firestore.collection("ventas")
-                        .whereGreaterThanOrEqualTo("fecha", inicio)
-                        .whereLessThanOrEqualTo("fecha", fin)
-                        .whereEqualTo("almacenId", almacenId)
-                        .get().await()
-                    
-                    Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapAlmacen.size()} ventas para el almacén $almacenId")
-                    snapAlmacen.documents.forEach { doc ->
-                        // 🔥 NO forzamos el vendedorId del usuario local si estamos bajando todo el almacén.
-                        // Dejamos que procesarDocumentoVenta lo extraiga del documento.
-                        procesarDocumentoVenta(doc, firestore, "") 
-                    }
+            mutex.withLock {
+                val ahora = System.currentTimeMillis()
+                val ultimaSync = ultimasDescargasDia[claveDia] ?: 0L
+                if (!forzar && ultimaSync > 0L && (ahora - ultimaSync) < COOLDOWN_VENTAS_DIA_MS) {
+                    val restantesSeg = ((COOLDOWN_VENTAS_DIA_MS - (ahora - ultimaSync)) / 1000L).coerceAtLeast(1L)
+                    Log.d("VentaRepo", "⚡ descargarVentasDia omitido por cooldown (${restantesSeg}s restantes) para '$claveDia'")
+                    return@withLock
                 }
 
-                // 2. Respaldo: Sincronizar por Vendedor (Para asegurar sus propias ventas si cambió de almacén)
-                if (vendedorId.isNotEmpty()) {
-                    val userRef = firestore.collection("users").document(vendedorId)
-                    val snapVendedor = firestore.collection("ventas")
-                        .whereGreaterThanOrEqualTo("fecha", inicio)
-                        .whereLessThanOrEqualTo("fecha", fin)
-                        .whereIn("vendedorId", listOf(vendedorId, userRef))
-                        .get().await()
+                Log.d("VentaRepo", "📡 VentaRepo: Sincronizando por Unidad. Almacén: $almacenId, Vendedor: $vendedorId")
 
-                    Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapVendedor.size()} ventas adicionales para el vendedor $vendedorId")
-                    snapVendedor.documents.forEach { doc ->
+                try {
+                    val docsVentas = mutableMapOf<String, com.google.firebase.firestore.DocumentSnapshot>()
+                    var recibioDesdeServidor = false
+
+                    // 1. Prioridad: Sincronizar por Almacén (Unidad de Negocio/Ruta)
+                    if (almacenId.isNotEmpty()) {
+                        val snapAlmacen = firestore.collection("ventas")
+                            .whereGreaterThanOrEqualTo("fecha", inicio)
+                            .whereLessThanOrEqualTo("fecha", fin)
+                            .whereEqualTo("almacenId", almacenId)
+                            .get().await()
+                        
+                        if (!snapAlmacen.metadata.isFromCache) recibioDesdeServidor = true
+                        Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapAlmacen.size()} ventas para el almacén $almacenId")
+                        snapAlmacen.documents.forEach { doc ->
+                            docsVentas[doc.id] = doc
+                        }
+                    }
+
+                    // 2. Respaldo: Sincronizar por Vendedor SOLO si el almacén no devolvió nada o está vacío
+                    if (vendedorId.isNotEmpty() && docsVentas.isEmpty()) {
+                        val userRef = firestore.collection("users").document(vendedorId)
+                        val snapVendedor = firestore.collection("ventas")
+                            .whereGreaterThanOrEqualTo("fecha", inicio)
+                            .whereLessThanOrEqualTo("fecha", fin)
+                            .whereIn("vendedorId", listOf(vendedorId, userRef))
+                            .get().await()
+
+                        if (!snapVendedor.metadata.isFromCache) recibioDesdeServidor = true
+                        Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapVendedor.size()} ventas adicionales para el vendedor $vendedorId")
+                        snapVendedor.documents.forEach { doc ->
+                            docsVentas[doc.id] = doc
+                        }
+                    }
+                    
+                    if (vendedorId.isEmpty() && almacenId.isEmpty()) {
+                        val snapshot = firestore.collection("ventas")
+                            .whereGreaterThanOrEqualTo("fecha", inicio)
+                            .whereLessThanOrEqualTo("fecha", fin)
+                            .get().await()
+                        
+                        if (!snapshot.metadata.isFromCache) recibioDesdeServidor = true
+                        Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapshot.size()} ventas para sincronización global")
+                        snapshot.documents.forEach { doc ->
+                            docsVentas[doc.id] = doc
+                        }
+                    }
+
+                    // Procesamos cada documento único una sola vez
+                    docsVentas.values.forEach { doc ->
                         procesarDocumentoVenta(doc, firestore, vendedorId)
                     }
-                }
-                
-                if (vendedorId.isEmpty() && almacenId.isEmpty()) {
-                    val snapshot = firestore.collection("ventas")
-                        .whereGreaterThanOrEqualTo("fecha", inicio)
-                        .whereLessThanOrEqualTo("fecha", fin)
-                        .get().await()
-                    
-                    Log.i("VentaRepo", "📡 VentaRepo: Se encontraron ${snapshot.size()} ventas para sincronización global")
-                    
-                    // 🔥 SINCRONIZACIÓN EN PARALELO: Descarga múltiple de detalles para mayor velocidad
-                    coroutineScope {
-                        snapshot.documents.map { doc ->
-                            async { procesarDocumentoVenta(doc, firestore, "") }
-                        }.awaitAll()
+
+                    if (recibioDesdeServidor) {
+                        ultimasDescargasDia[claveDia] = System.currentTimeMillis()
                     }
+                } catch (e: Exception) {
+                    Log.e("VentaRepo", "❌ Error Firebase descargarVentasDia: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.e("VentaRepo", "❌ Error Firebase descargarVentasDia: ${e.message}")
             }
 
             return@withContext if (almacenId.isNotEmpty()) {
@@ -460,17 +613,29 @@ class VentaRepository(
     ) {
         try {
             val localId = doc.getString("localId") ?: doc.id
-            
-            // 🛡️ OPTIMIZACIÓN DE CARGA: Si la venta ya existe en local y está sincronizada, no re-descargar
-            val ventaExistente = ventaDao.obtenerVentaPorId(localId)
             val estadoFirestore = doc.getString("estado") ?: "pagada"
-            
-            if (ventaExistente != null && ventaExistente.sincronizado && ventaExistente.estado == estadoFirestore) {
-                // Si la venta ya existe y está bien, verificamos que tenga detalles antes de saltar
-                // (Para corregir casos donde el SyncManager descargó cabeceras pero no detalles)
-                val tieneDetalles = ventaDao.obtenerDetallesPorVenta(localId).isNotEmpty()
+            val fotoNube = doc.getString("fotoEvidenciaVisita")?.takeIf { it.isNotBlank() }
+
+            // 🛡️ OPTIMIZACIÓN DE CARGA: Si la venta ya existe en local
+            val ventaExistente = ventaDao.obtenerVentaPorId(localId) ?: ventaDao.obtenerVentaPorId(doc.id)
+            if (ventaExistente != null) {
+                val tieneDetalles = ventaDao.obtenerDetallesPorVenta(ventaExistente.id).isNotEmpty()
                 if (tieneDetalles || ventaExistente.total == 0.0) {
-                    return 
+                    val fotoCambio = fotoNube != null && ventaExistente.fotoEvidenciaVisita != fotoNube
+                    // Si el estado, firestoreId, foto de evidencia o sincronización necesitan actualizarse, lo hacemos en local sin tocar subcolecciones
+                    if (!ventaExistente.sincronizado || ventaExistente.firestoreId.isNullOrEmpty() || ventaExistente.estado != estadoFirestore || fotoCambio) {
+                        ventaDao.actualizarVenta(ventaExistente.copy(
+                            sincronizado = true,
+                            firestoreId = doc.id,
+                            estado = estadoFirestore,
+                            fotoEvidenciaVisita = fotoNube ?: ventaExistente.fotoEvidenciaVisita,
+                            fotoSincronizada = if (fotoNube != null) true else ventaExistente.fotoSincronizada,
+                            motivoCancelacion = doc.getString("motivoCancelacion") ?: ventaExistente.motivoCancelacion,
+                            canceladoPorNombre = doc.getString("canceladoPorNombre") ?: ventaExistente.canceladoPorNombre,
+                            fechaCancelacion = doc.getTimestamp("fechaCancelacion")?.toDate()?.time ?: ventaExistente.fechaCancelacion
+                        ))
+                    }
+                    return
                 }
             }
 
@@ -520,7 +685,15 @@ class VentaRepository(
                 latitudVenta = doc.getDouble("latitudVenta") ?: 0.0,
                 longitudVenta = doc.getDouble("longitudVenta") ?: 0.0,
                 fueraDeRango = doc.getBoolean("fueraDeRango") ?: false,
-                fotoEvidenciaVisita = doc.getString("fotoEvidenciaVisita"),
+                fotoEvidenciaVisita = fotoNube ?: ventaExistente?.fotoEvidenciaVisita,
+                fotoSincronizada = fotoNube != null || (ventaExistente?.fotoSincronizada == true),
+                distanciaAlClienteMetros = (doc.get("distanciaAlClienteMetros") as? Number)?.toFloat() ?: -1f,
+                precisionGpsMetros = (doc.get("precisionGpsMetros") as? Number)?.toFloat() ?: -1f,
+                tiempoPermanenciaSeg = (doc.get("tiempoPermanenciaSeg") as? Number)?.toLong() ?: 0L,
+                horaLlegadaLocal = (doc.get("horaLlegadaLocal") as? Number)?.toLong() ?: 0L,
+                origenValidacion = doc.getString("origenValidacion") ?: "NO_VERIFICADO",
+                alertaMockGps = doc.getBoolean("alertaMockGps") ?: false,
+                visitaId = doc.getString("visitaId"),
                 sincronizado = true,
                 firestoreId = doc.id,
                 estado = estadoFirestore,
@@ -578,7 +751,14 @@ class VentaRepository(
         longitud: Double = 0.0,
         fueraDeRango: Boolean = false,
         fotoEvidencia: String? = null,
-        motivoVisita: String? = null
+        motivoVisita: String? = null,
+        distanciaAlClienteMetros: Float = -1f,
+        precisionGpsMetros: Float = -1f,
+        tiempoPermanenciaSeg: Long = 0L,
+        horaLlegadaLocal: Long = 0L,
+        origenValidacion: String = "NO_VERIFICADO",
+        alertaMockGps: Boolean = false,
+        visitaId: String? = null
     ): String = withContext(Dispatchers.IO) {
         val idLocal = UUID.randomUUID().toString()
         val horaDispositivo = System.currentTimeMillis()
@@ -624,6 +804,13 @@ class VentaRepository(
             longitudVenta = longitud,
             fueraDeRango = fueraDeRango,
             fotoEvidenciaVisita = fotoEvidencia,
+            distanciaAlClienteMetros = distanciaAlClienteMetros,
+            precisionGpsMetros = precisionGpsMetros,
+            tiempoPermanenciaSeg = tiempoPermanenciaSeg,
+            horaLlegadaLocal = horaLlegadaLocal,
+            origenValidacion = origenValidacion,
+            alertaMockGps = alertaMockGps,
+            visitaId = visitaId,
             sincronizado = false,
             motivoVisita = motivoVisita
         )
@@ -689,21 +876,18 @@ class VentaRepository(
      * Descarga y guarda en Room el historial de un cliente específico de los últimos 90 días.
      */
     suspend fun descargarHistorialCliente90Dias(clienteId: String, rutaIdPadre: String? = null) = withContext(Dispatchers.IO) {
-        // 🔥 OPTIMIZACIÓN EMPRESARIAL:
-        // Si ya descargamos la ruta completa recientemente, las ventas de este cliente YA deberían estar en local.
-        // Solo procedemos si no tenemos ruta padre o si la ruta no ha sido sincronizada.
-        if (!rutaIdPadre.isNullOrEmpty()) {
-            val lastSync = rutasRecientes[rutaIdPadre] ?: 0L
-            if (System.currentTimeMillis() - lastSync < cacheTimeLimit) {
-                // Verificamos si al menos tenemos una venta en local para este cliente
-                val tieneVentas = withContext(Dispatchers.IO) { 
-                    ventaDao.obtenerTodoHistorialCliente(clienteId).isNotEmpty() 
-                }
-                if (tieneVentas) {
-                    Log.d("VentaRepo", "⚡ Omitiendo historial de cliente $clienteId (Ya cubierto por ruta $rutaIdPadre)")
-                    return@withContext
-                }
-            }
+        // 🛡️ BLINDAJE LOCAL-FIRST:
+        // Si el cliente ya tiene historial registrado en Room, NO consultar Firestore
+        val tieneVentasLocales = ventaDao.obtenerTodoHistorialCliente(clienteId).isNotEmpty()
+        if (tieneVentasLocales) {
+            Log.d("VentaRepo", "⚡ Omitiendo descarga cloud para cliente $clienteId: ya cubierto localmente en Room")
+            return@withContext
+        }
+
+        // Si se indicó ruta padre y la ruta fue sincronizada recientemente, tampoco consultar
+        if (!rutaIdPadre.isNullOrEmpty() && rutaPadreSincronizadaRecientemente(rutaIdPadre)) {
+            Log.d("VentaRepo", "⚡ Omitiendo historial de cliente $clienteId (Ya cubierto por ruta $rutaIdPadre)")
+            return@withContext
         }
 
         val firestore = FirebaseFirestore.getInstance()
@@ -717,6 +901,7 @@ class VentaRepository(
             val snap = firestore.collection("ventas")
                 .whereEqualTo("clienteId", clienteId)
                 .whereGreaterThanOrEqualTo("fecha", com.google.firebase.Timestamp(noventaDiasAtras))
+                .limit(20)
                 .get().await()
 
             Log.i("VentaRepo", "✅ Se encontraron ${snap.size()} ventas históricas para el cliente")
@@ -733,23 +918,93 @@ class VentaRepository(
      */
     suspend fun actualizarFotoEvidencia(ventaLocalId: String, firestoreId: String, pathLocal: String): Boolean = withContext(Dispatchers.IO) {
         try {
+            val docId = firestoreId.ifBlank { ventaLocalId }
+            if (pathLocal.startsWith("http", ignoreCase = true)) {
+                ventaDao.marcarFotoSincronizada(ventaLocalId)
+                return@withContext true
+            }
+
             val file = java.io.File(pathLocal)
-            if (!file.exists()) return@withContext true
+            if (!file.exists()) {
+                // Si el archivo local ya no existe, verificamos si ya fue subida a Firestore
+                val remoteSnap = FirebaseFirestore.getInstance().collection("ventas").document(docId).get().await()
+                val remoteUrl = remoteSnap.getString("fotoEvidenciaVisita")?.takeIf { it.isNotBlank() }
+                if (remoteUrl != null) {
+                    ventaDao.obtenerVentaPorId(ventaLocalId)?.let { local ->
+                        ventaDao.actualizarVenta(local.copy(fotoEvidenciaVisita = remoteUrl, fotoSincronizada = true))
+                    }
+                } else {
+                    ventaDao.marcarFotoSincronizada(ventaLocalId)
+                }
+                return@withContext true
+            }
 
             val storageRef = com.google.firebase.storage.FirebaseStorage.getInstance().reference
                 .child("evidencias_visita/${ventaLocalId}.jpg")
-            
+
             val fileUri = android.net.Uri.fromFile(file)
             storageRef.putFile(fileUri).await()
             val urlDescarga = storageRef.downloadUrl.await().toString()
 
-            com.google.firebase.firestore.FirebaseFirestore.getInstance().collection("ventas").document(firestoreId)
+            FirebaseFirestore.getInstance().collection("ventas").document(docId)
                 .update("fotoEvidenciaVisita", urlDescarga).await()
-            
+
+            // Guardamos la URL pública también en Room para que se muestre sin depender del archivo temporal
+            val ventaLocal = ventaDao.obtenerVentaPorId(ventaLocalId)
+            if (ventaLocal != null) {
+                ventaDao.actualizarVenta(
+                    ventaLocal.copy(
+                        fotoEvidenciaVisita = urlDescarga,
+                        fotoSincronizada = true
+                    )
+                )
+            } else {
+                ventaDao.marcarFotoSincronizada(ventaLocalId)
+            }
+
+            // Limpieza inmediata del archivo local temporal tras confirmar sincronización en nube y Room
+            try {
+                if (file.exists() && file.parentFile?.name == "evidencias") {
+                    file.delete()
+                }
+            } catch (e: Exception) {
+                Log.w("VentaRepo", "No se pudo borrar archivo local ya sincronizado: ${e.message}")
+            }
+
             true
         } catch (e: Exception) {
             Log.e("VentaRepo", "Error en actualizacion tardia de foto: ${e.message}")
             false
+        }
+    }
+
+    /**
+     * Limpia fotografías locales en filesDir/evidencias que tengan más de [maxEdadDias] días
+     * y que ya no pertenezcan a ninguna venta pendiente de sincronización.
+     */
+    suspend fun limpiarEvidenciasLocalesAntiguas(context: android.content.Context, maxEdadDias: Int = 7) = withContext(Dispatchers.IO) {
+        try {
+            val dir = java.io.File(context.filesDir, "evidencias")
+            if (!dir.exists() || !dir.isDirectory) return@withContext
+
+            val pendientesVenta = ventaDao.obtenerVentasPendientes()
+            val pendientesFoto = ventaDao.obtenerVentasConFotoPendiente()
+            val rutasProtegidas = (pendientesVenta + pendientesFoto)
+                .mapNotNull { it.fotoEvidenciaVisita }
+                .filter { !it.startsWith("http", ignoreCase = true) }
+                .toSet()
+
+            val limiteMs = System.currentTimeMillis() - (maxEdadDias * 24L * 60L * 60L * 1000L)
+            dir.listFiles()?.forEach { archivo ->
+                if (archivo.isFile &&
+                    archivo.absolutePath !in rutasProtegidas &&
+                    archivo.lastModified() < limiteMs
+                ) {
+                    archivo.delete()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("VentaRepo", "Error limpiando evidencias locales antiguas: ${e.message}")
         }
     }
 
@@ -769,7 +1024,14 @@ class VentaRepository(
         latitudVenta: Double = 0.0,
         longitudVenta: Double = 0.0,
         fecha: Long = System.currentTimeMillis(), 
-        motivoVisita: String? = null
+        motivoVisita: String? = null,
+        distanciaAlClienteMetros: Float = -1f,
+        precisionGpsMetros: Float = -1f,
+        tiempoPermanenciaSeg: Long = 0L,
+        horaLlegadaLocal: Long = 0L,
+        origenValidacion: String = "NO_VERIFICADO",
+        alertaMockGps: Boolean = false,
+        visitaId: String? = null
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val url = "https://registrarventa-ffx6p2iwrq-uc.a.run.app"
         val client = OkHttpClient()
@@ -788,6 +1050,13 @@ class VentaRepository(
                 put("motivoVisita", motivoVisita)
                 put("rutaId", rutaId)
                 put("rutaNombre", rutaNombre)
+                put("distanciaAlClienteMetros", distanciaAlClienteMetros)
+                put("precisionGpsMetros", precisionGpsMetros)
+                put("tiempoPermanenciaSeg", tiempoPermanenciaSeg)
+                put("horaLlegadaLocal", horaLlegadaLocal)
+                put("origenValidacion", origenValidacion)
+                put("alertaMockGps", alertaMockGps)
+                put("visitaId", visitaId)
                 put("productos", JSONArray().apply {
                     productos.forEach { p ->
                         put(
